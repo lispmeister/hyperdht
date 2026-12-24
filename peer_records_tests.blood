@@ -1,0 +1,134 @@
+namespace hyperdht
+
+// Public RFC 8032 TEST 1 key and HyperDHT 6.29.0 lib/messages.js fixtures.
+priv const RECORD_SEED: str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+priv const RECORD_KEY: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+priv const RECORD_HEX: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a027f00000192107f0000029201"
+priv const LOOKUP_HEX: str = "01d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a027f00000192107f0000029201fdfd00"
+
+priv fn record() -> PeerRecord fails { std.Malformed } {
+    let key = std.enc.hex_decode_vec(RECORD_KEY)?
+    PeerRecord { public_key: move key, relay_addresses: [
+        Address { host: "127.0.0.1", port: 4242 },
+        Address { host: "127.0.0.2", port: 402 }
+    ] }
+}
+
+test "peer: find-peer target, IPv4 records and short inputs" {
+    let .Ok(peer) = try record() else { assert false; return }
+    let .Some(target) = find_peer_target(peer.public_key) else { assert false; return }
+    assert std.enc.hex_str(target) == "7849ac3049680be1ef762efe0d36e01733c3464eb0c7c558138acf24bb263bd3"
+    let bytes = std.bytes.Bytes.new()
+    assert peer_encode(mut bytes, peer)
+    assert bytes.len() == peer_size(peer) && std.enc.hex_str(bytes) == RECORD_HEX
+    let reader = std.bytes.Reader.new(bytes)
+    let .Some(decoded) = peer_decode(mut reader) else { assert false; return }
+    assert reader.is_empty() && std.json.encode(decoded) == std.json.encode(peer)
+    for i in 0..bytes.len() {
+        let short = std.bytes.Reader.new(bytes.view_of()[..i])
+        assert peer_decode(mut short).is_none()
+    }
+}
+
+test "lookup: direct record encoding and legacy replies with no bump" {
+    let .Ok(peer) = try record() else { assert false; return }
+    let reply = LookupReply { peers: [move peer], bump: 253 }
+    let out = std.bytes.Bytes.new()
+    assert lookup_encode(mut out, reply)
+    assert out.len() == lookup_size(reply) && std.enc.hex_str(out) == LOOKUP_HEX
+    let reader = std.bytes.Reader.new(out)
+    let .Some(decoded) = lookup_decode(mut reader) else { assert false; return }
+    assert reader.is_empty() && std.json.encode(decoded) == std.json.encode(reply)
+    let legacy = std.bytes.Reader.new(out.view_of()[..out.len() - 3])
+    let .Some(old) = lookup_decode(mut legacy) else { assert false; return }
+    assert legacy.is_empty() && old.bump == 0 && old.peers.len() == 1
+    let short = std.bytes.Reader.new(out.view_of()[..out.len() - 1])
+    assert lookup_decode(mut short).is_none()
+    let huge = std.bytes.Reader.new([0xfeu8, 1, 0, 16, 0])
+    assert lookup_decode(mut huge).is_none()
+}
+
+test "announce: all fields, signature and wrong token" {
+    let .Ok(peer) = try record() else { assert false; return }
+    let seed: [u8; 32] = [0; 32]
+    let .Ok(_) = try std.enc.hex_decode(RECORD_SEED, mut seed) else { assert false; return }
+    let pair = hypercore_crypto.KeyPair.from_seed(mut seed)
+    defer hypercore_crypto.KeyPair.wipe(move pair)
+    let ann = Announce.new(move peer)
+    ann.refresh = .Some(std.slice.to_vec([4u8; 32]))
+    ann.bump = 65536
+    let target: [u8; 32] = [1; 32]
+    let token: [u8; 32] = [2; 32]
+    let id: [u8; 32] = [3; 32]
+    assert sign_announce(mut ann, ANNOUNCE, target, token, id, pair)
+    let out = std.bytes.Bytes.new()
+    assert announce_encode(mut out, ann)
+    assert out.len() == announce_size(ann) && out.view_of()[0] == 15
+    let reader = std.bytes.Reader.new(out)
+    let .Some(parsed) = announce_decode(mut reader) else { assert false; return }
+    assert reader.is_empty() && std.json.encode(parsed) == std.json.encode(ann)
+    assert verify_announce(parsed, ANNOUNCE, target, token, id)
+    assert !verify_announce(parsed, ANNOUNCE, target, id, id)
+    let .Some(sig) = parsed.signature else { assert false; return }
+    assert std.enc.hex_str(sig) == "717accfdba3878e44a976817d38be832ebadcdf88e2f5e495a0e4480ec00d8ba0ae75a2a57e07890c3caaf817ff9431215e856e9964db3c3655c9c42c145f30b"
+    for i in 0..out.len() {
+        let short = std.bytes.Reader.new(out.view_of()[..i])
+        assert announce_decode(mut short).is_none()
+    }
+}
+
+test "unannounce: separate signing namespace and changed peer" {
+    let .Ok(peer) = try record() else { assert false; return }
+    let seed: [u8; 32] = [0; 32]
+    let .Ok(_) = try std.enc.hex_decode(RECORD_SEED, mut seed) else { assert false; return }
+    let pair = hypercore_crypto.KeyPair.from_seed(mut seed)
+    defer hypercore_crypto.KeyPair.wipe(move pair)
+    let ann = Announce.new(move peer)
+    ann.refresh = .Some(std.slice.to_vec([4u8; 32]))
+    ann.bump = 65536
+    let target: [u8; 32] = [1; 32]
+    let token: [u8; 32] = [2; 32]
+    let id: [u8; 32] = [3; 32]
+    assert sign_announce(mut ann, UNANNOUNCE, target, token, id, pair)
+    assert verify_announce(ann, UNANNOUNCE, target, token, id)
+    assert !verify_announce(ann, ANNOUNCE, target, token, id)
+    let .Some(unann) = ann.signature.take() else { assert false; return }
+    assert std.enc.hex_str(unann) == "f17545880d6f5337b791f43e289baa2ac2455aa7f3b2e4e154a5269eb819d1a7a1bd37876819f12219c6c5d5d3035218252bd2207d3def69d0ceec0862cecd0a"
+    ann.signature = .Some(move unann)
+    let .Some(changed) = ann.peer.take() else { assert false; return }
+    changed.relay_addresses[0].port = 1234
+    ann.peer = .Some(move changed)
+    assert !verify_announce(ann, UNANNOUNCE, target, token, id)
+}
+
+test "records: refresh commitment and invalid field widths" {
+    let candidate: [u8; 32] = [42; 32]
+    let .Ok(stored) = try hypercore_crypto.hash(candidate) else { assert false; return }
+    assert valid_refresh(stored, candidate)
+    assert !valid_refresh(candidate, candidate)
+    assert !valid_refresh(stored, candidate[..31])
+    let .Ok(peer) = try record() else { assert false; return }
+    let ann = Announce.new(move peer)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(99)
+    ann.refresh = .Some([42])
+    assert !announce_encode(mut out, ann)
+    ann.refresh = .None
+    ann.signature = .Some(std.slice.to_vec([0u8; 63]))
+    assert !announce_encode(mut out, ann)
+    assert std.enc.hex_str(out) == "63"
+    let unknown = std.bytes.Reader.new([0x10u8])
+    assert announce_decode(mut unknown).is_none()
+}
+
+test "stored peers: three relays and monotonic bumps with a clock drift cap" {
+    let .Ok(peer) = try record() else { assert false; return }
+    peer.relay_addresses.push(Address { host: "127.0.0.3", port: 4000 })
+    peer.relay_addresses.push(Address { host: "127.0.0.4", port: 4001 })
+    let limited = stored_peer(move peer)
+    assert limited.relay_addresses.len() == 3 && limited.relay_addresses[2].port == 4000
+    assert record_bump(2, 1, 1000) == 2
+    assert record_bump(2, 3, 1000) == 3
+    assert record_bump(2, 61000, 1000) == 61000
+    assert record_bump(2, 61001, 1000) == 2
+}

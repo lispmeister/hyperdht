@@ -1,0 +1,172 @@
+namespace hyperdht
+
+pub const FIND_PEER: u64 = 2
+pub const LOOKUP: u64 = 3
+pub const ANNOUNCE: u64 = 4
+pub const UNANNOUNCE: u64 = 5
+
+@derive(std.Json)
+pub struct PeerRecord {
+    pub public_key: Vec<u8>
+    pub relay_addresses: Vec<Address>
+}
+
+@derive(std.Json)
+pub struct LookupReply {
+    pub peers: Vec<PeerRecord>
+    pub bump: u64
+}
+
+@derive(std.Json)
+pub struct Announce {
+    pub peer: Option<PeerRecord>
+    pub refresh: Option<Vec<u8>>
+    pub signature: Option<Vec<u8>>
+    pub bump: u64
+}
+
+pub fn Announce.new(move peer: PeerRecord) -> Announce {
+    Announce { peer: .Some(move peer), refresh: .None, signature: .None, bump: 0 }
+}
+
+/// FIND_PEER sends the hash of the public key as the RPC target. Both
+/// FIND_PEER and LOOKUP use an absent request value and may return no value.
+pub fn find_peer_target(public_key: [u8]) -> Option<[u8; 32]> {
+    if public_key.len() != 32 { return .None }
+    try hypercore_crypto.hash(public_key)
+}
+
+pub fn peer_size(peer: PeerRecord) -> u64 {
+    32 + list_size(peer.relay_addresses.len(), 6)
+}
+
+/// One FIND_PEER reply or a peer embedded in LOOKUP or ANNOUNCE.
+pub fn peer_encode(mut out: std.bytes.Bytes, peer: PeerRecord) -> bool {
+    let start = out.len()
+    if !compact_encoding.fixed32_encode(mut out, peer.public_key) { return false }
+    if write_addresses(mut out, peer.relay_addresses, false) { return true }
+    out.truncate(start)
+    false
+}
+
+pub fn peer_decode(mut reader: std.bytes.Reader) -> Option<PeerRecord> {
+    let .Some(key) = compact_encoding.fixed32_decode(mut reader) else { return .None }
+    let public_key = std.slice.to_vec(key)
+    let .Some(relays) = compact_encoding.array_decode(mut reader, read_ipv4) else { return .None }
+    .Some(PeerRecord { public_key: move public_key, relay_addresses: move relays })
+}
+
+priv fn read_peer(source: std.bytes.Reader) -> (Option<PeerRecord>, u64) {
+    let reader = source
+    let peer = peer_decode(mut reader)
+    (move peer, reader.pos())
+}
+
+pub fn lookup_size(reply: LookupReply) -> u64 {
+    compact_encoding.array_size(reply.peers, peer_size) + compact_encoding.uint_size(reply.bump)
+}
+
+/// The JS lookupRawReply encoder takes already encoded peers. Write the
+/// records directly after the count without adding per-record lengths.
+pub fn lookup_encode(mut out: std.bytes.Bytes, reply: LookupReply) -> bool {
+    if reply.peers.len() > 0x100000 || reply.bump > MAX_SAFE { return false }
+    let start = out.len()
+    compact_encoding.uint_encode(mut out, reply.peers.len())
+    for peer in reply.peers {
+        if !peer_encode(mut out, peer) {
+            out.truncate(start)
+            return false
+        }
+    }
+    compact_encoding.uint_encode(mut out, reply.bump)
+    true
+}
+
+/// Pass a reader limited to the RPC value. A legacy reply ends directly
+/// after the last peer and has an implicit bump of zero.
+pub fn lookup_decode(mut reader: std.bytes.Reader) -> Option<LookupReply> {
+    let .Some(peers) = compact_encoding.array_decode(mut reader, read_peer) else { return .None }
+    let bump: u64 = 0
+    if !reader.is_empty() {
+        let .Some(n) = read_uint(mut reader) else { return .None }
+        bump = n
+    }
+    .Some(LookupReply { peers: move peers, bump })
+}
+
+pub fn announce_size(ann: Announce) -> u64 {
+    let size: u64 = 1
+    if ann.peer is .Some(peer) { size += peer_size(peer) }
+    if ann.refresh.is_some() { size += 32 }
+    if ann.signature.is_some() { size += 64 }
+    if ann.bump != 0 { size += compact_encoding.uint_size(ann.bump) }
+    size
+}
+
+priv fn write_announcement(mut out: std.bytes.Bytes, ann: Announce) -> bool {
+    if ann.bump > MAX_SAFE { return false }
+    let flags: u64 = 0
+    if ann.peer.is_some() { flags |= 1 }
+    if ann.refresh.is_some() { flags |= 2 }
+    if ann.signature.is_some() { flags |= 4 }
+    if ann.bump != 0 { flags |= 8 }
+    compact_encoding.uint_encode(mut out, flags)
+    if ann.peer is .Some(peer) {
+        if !peer_encode(mut out, peer) { return false }
+    }
+    if ann.refresh is .Some(refresh) {
+        if !compact_encoding.fixed32_encode(mut out, refresh) { return false }
+    }
+    if ann.signature is .Some(signature) {
+        if !compact_encoding.fixed64_encode(mut out, signature) { return false }
+    }
+    if ann.bump != 0 { compact_encoding.uint_encode(mut out, ann.bump) }
+    true
+}
+
+/// ANNOUNCE and UNANNOUNCE share one value codec and use separate signing
+/// namespaces. Authentication is a separate step after decoding.
+pub fn announce_encode(mut out: std.bytes.Bytes, ann: Announce) -> bool {
+    let start = out.len()
+    if write_announcement(mut out, ann) { return true }
+    out.truncate(start)
+    false
+}
+
+pub fn announce_decode(mut reader: std.bytes.Reader) -> Option<Announce> {
+    let .Some(flags) = read_uint(mut reader) else { return .None }
+    if flags > 15 { return .None }
+    let ann = Announce { peer: .None, refresh: .None, signature: .None, bump: 0 }
+    if flags & 1 != 0 {
+        let .Some(peer) = peer_decode(mut reader) else { return .None }
+        ann.peer = .Some(move peer)
+    }
+    if flags & 2 != 0 {
+        let .Some(refresh) = compact_encoding.fixed32_decode(mut reader) else { return .None }
+        ann.refresh = .Some(std.slice.to_vec(refresh))
+    }
+    if flags & 4 != 0 {
+        let .Some(signature) = compact_encoding.fixed64_decode(mut reader) else { return .None }
+        ann.signature = .Some(std.slice.to_vec(signature))
+    }
+    if flags & 8 != 0 {
+        let .Some(bump) = read_uint(mut reader) else { return .None }
+        ann.bump = bump
+    }
+    .Some(move ann)
+}
+
+/// Only call after verifying the complete record, including every relay.
+/// The persistent store keeps the first three addresses for lookup replies.
+pub fn stored_peer(move peer: PeerRecord) -> PeerRecord {
+    if peer.relay_addresses.len() > 3 { peer.relay_addresses.truncate(3) }
+    move peer
+}
+
+/// Apply the persistent store's monotonic bump and 60-second drift rule
+/// for topic announcements. Self announcements bypass this field.
+pub fn record_bump(current: u64, proposed: u64, now_ms: u64) -> u64 {
+    if proposed <= current || proposed > MAX_SAFE { return current }
+    if proposed > now_ms && proposed - now_ms > 60000 { return current }
+    proposed
+}

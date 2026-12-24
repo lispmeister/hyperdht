@@ -1,0 +1,57 @@
+namespace hyperdht
+
+// HyperDHT signs namespace || BLAKE2b-256(target || id || token || peer || refresh).
+// The bump timestamp is outside this signature and needs its own drift check.
+priv fn signable(
+    ann: Announce, command: u64, target: [u8], token: [u8], id: [u8]
+) -> Option<[u8; 64]> {
+    if command != ANNOUNCE && command != UNANNOUNCE { return .None }
+    if target.len() != 32 || token.len() != 32 || id.len() != 32 { return .None }
+    let .Some(peer) = ann.peer else { return .None }
+    let bytes = std.bytes.Bytes.new()
+    if !peer_encode(mut bytes, peer) { return .None }
+    let refresh = target[..0]
+    if ann.refresh is .Some(value) {
+        if value.len() != 32 { return .None }
+        refresh = value.view_of()
+    }
+    let chunks: [[u8]; 5] = [target, id, token, bytes.view_of(), refresh]
+    let .Ok(hash) = try hypercore_crypto.hash_batch(chunks) else { return .None }
+    let .Ok(ns) = try hypercore_crypto.namespace_ids(b"hyperswarm/dht", [command.to_u8()]) else { return .None }
+    let message: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        message[i] = ns[0][i]
+        message[i + 32] = hash[i]
+    }
+    .Some(message)
+}
+
+/// Sign for the receiving node's ID and token. Reject an unrelated key pair.
+pub fn sign_announce(
+    mut ann: Announce, command: u64, target: [u8], token: [u8], id: [u8], pair: hypercore_crypto.KeyPair
+) -> bool {
+    ann.signature = .None
+    let .Some(peer) = ann.peer else { return false }
+    if !pair.matches_public(peer.public_key) { return false }
+    let .Some(message) = signable(ann, command, target, token, id) else { return false }
+    let signature = pair.sign(message)
+    ann.signature = .Some(std.slice.to_vec(signature))
+    true
+}
+
+/// Verify before applying the upstream storage limit of three relays.
+/// The caller separately checks the RPC token against the observed sender.
+pub fn verify_announce(ann: Announce, command: u64, target: [u8], token: [u8], id: [u8]) -> bool {
+    let .Some(peer) = ann.peer else { return false }
+    let .Some(signature) = ann.signature else { return false }
+    let .Some(message) = signable(ann, command, target, token, id) else { return false }
+    hypercore_crypto.verify(message, signature, peer.public_key)
+}
+
+/// Check a refresh preimage against the current 32-byte commitment. Replace
+/// the stored commitment with candidate after a successful refresh.
+pub fn valid_refresh(stored: [u8], candidate: [u8]) -> bool {
+    if stored.len() != 32 || candidate.len() != 32 { return false }
+    let .Ok(hash) = try hypercore_crypto.hash(candidate) else { return false }
+    std.crypto.ct_eq_fixed(stored, hash)
+}
