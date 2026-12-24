@@ -13,6 +13,7 @@ pub linear struct Negotiated {
     pub observed: dht_rpc.Peer
     pub relay: dht_rpc.Peer
     pub payload: NoisePayload
+    priv firewall: u64
     priv udx: UdxInfo
     priv early: Vec<EarlyPacket>
 }
@@ -65,7 +66,7 @@ pub fn negotiate(
     Negotiated {
         noise: move session, initiator: true, local_id, remote_id: udx.id.to_u32(), remote_key: key,
         endpoint: move server, observed: move route.reply.to, relay: move route.from,
-        payload: move reply, udx, early: move early
+        payload: move reply, firewall: payload.firewall, udx, early: move early
     }
 }
 
@@ -136,6 +137,18 @@ pub fn Registry.accept(
         let local_id = std.bytes.load_u32_le(hypercore_crypto.random_bytes(4)?, 0)
         if allowed {
             routed_offer(mut payload, local, local_id)
+            if payload.holepunch is .Some(hp) {
+                if hp.relays.is_empty() {
+                    let relays: Vec<RelayInfo> = []
+                    for relay in reg.relays {
+                        relays.push(RelayInfo {
+                            relay_address: as_address(as_peer(relay.relay_address)),
+                            peer_address: as_address(as_peer(relay.peer_address))
+                        })
+                    }
+                    payload.holepunch = .Some(HolepunchInfo { id: hp.id, relays: move relays })
+                }
+            }
         } else {
             payload = NoisePayload.new(1, 0)
         }
@@ -148,7 +161,7 @@ pub fn Registry.accept(
         return Negotiated {
             noise: move session, initiator: false, local_id, remote_id: udx.id.to_u32(), remote_key: key,
             endpoint: move offer.peer, observed: move local, relay: move item.from,
-            payload: move remote, udx, early: []
+            payload: move remote, firewall: payload.firewall, udx, early: []
         }
     }
 }

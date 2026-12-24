@@ -1,0 +1,121 @@
+namespace hyperdht
+
+// HyperDHT 6.29.0 lib/{messages,secure-payload}.js. The relay sees the
+// envelope and a nonce followed by a sodium secretbox. Only the peers see
+// the NAT round, candidate endpoints and mutually echoed tokens.
+priv const PEER_HOLEPUNCH: u64 = 1
+
+priv struct Punch {
+    round: u64
+    firewall: u64
+    punching: bool
+    token: Option<[u8; 32]>
+    echo: Option<[u8; 32]>
+}
+
+priv fn punch_seal(
+    key: [u8; 32], nonce: [u8; 24], state: Punch,
+    observed: dht_rpc.Peer, remote: Option<dht_rpc.Peer>
+) -> Option<std.bytes.Bytes> {
+    let plain = std.bytes.Bytes.new()
+    let flags: u64 = 4
+    if state.punching { flags |= 2 }
+    if remote.is_some() { flags |= 8 }
+    if state.token.is_some() { flags |= 16 }
+    if state.echo.is_some() { flags |= 32 }
+    compact_encoding.uint_encode(mut plain, flags)
+    compact_encoding.uint_encode(mut plain, 0)
+    compact_encoding.uint_encode(mut plain, state.firewall)
+    compact_encoding.uint_encode(mut plain, state.round)
+    compact_encoding.uint_encode(mut plain, 1)
+    if !dht_rpc.peer_encode(mut plain, observed) { return .None }
+    if remote is .Some(endpoint) {
+        if !dht_rpc.peer_encode(mut plain, endpoint) { return .None }
+    }
+    if state.token is .Some(token) { plain.push_bytes(token) }
+    if state.echo is .Some(echo) { plain.push_bytes(echo) }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(nonce)
+    bytes.push_bytes(hypercore_crypto.secretbox_easy(key, nonce, plain))
+    .Some(move bytes)
+}
+
+priv fn read_token(mut reader: std.bytes.Reader) -> Option<[u8; 32]> {
+    let .Some(bytes) = compact_encoding.fixed32_decode(mut reader) else { return .None }
+    let token: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut token, bytes)
+    .Some(token)
+}
+
+priv fn punch_open(
+    key: [u8; 32], packet: [u8], observed: dht_rpc.Peer, endpoint: dht_rpc.Peer
+) -> Option<Punch> {
+    if packet.len() < 44 || packet.len() > 1024 { return .None }
+    let nonce: [u8; 24] = [0; 24]
+    let _ = std.slice.copy_bytes(mut nonce, packet[..24])
+    let .Some(plain) = hypercore_crypto.secretbox_open_easy(key, nonce, packet[24..]) else { return .None }
+    let reader = std.bytes.Reader.new(plain)
+    let .Some(flags) = compact_encoding.uint_decode(mut reader) else { return .None }
+    if flags >= 64 || flags & 1 != 0 || flags & 4 == 0 { return .None }
+    if compact_encoding.uint_decode(mut reader) != .Some(0) { return .None }
+    let .Some(firewall) = compact_encoding.uint_decode(mut reader) else { return .None }
+    let .Some(round) = compact_encoding.uint_decode(mut reader) else { return .None }
+    if (firewall != 1 && firewall != 2) || round > 0xfc { return .None }
+    let .Some(count) = compact_encoding.uint_decode(mut reader) else { return .None }
+    if count > 16 { return .None }
+    let found = false
+    for _ in 0..count {
+        let .Some(addr) = dht_rpc.peer_decode(mut reader) else { return .None }
+        if same_peer(addr, endpoint) { found = true }
+    }
+    if !found { return .None }
+    if flags & 8 != 0 {
+        let .Some(remote) = dht_rpc.peer_decode(mut reader) else { return .None }
+        if !same_peer(remote, observed) { return .None }
+    }
+    let token: Option<[u8; 32]> = .None
+    let echo: Option<[u8; 32]> = .None
+    if flags & 16 != 0 {
+        token = read_token(mut reader)
+        if token.is_none() { return .None }
+    }
+    if flags & 32 != 0 {
+        echo = read_token(mut reader)
+        if echo.is_none() { return .None }
+    }
+    if !reader.is_empty() { return .None }
+    .Some(Punch { round, firewall, punching: flags & 2 != 0, token, echo })
+}
+
+// The rendezvous relay changes mode and substitutes the observed source.
+// Neither the forwarded address nor any other advertised candidate may
+// redirect our probes away from the earlier Noise-authenticated endpoint.
+priv fn punch_body(mode: u64, id: u64, cipher: [u8], peer: dht_rpc.Peer) -> Option<Vec<u8>> {
+    let body = std.bytes.Bytes.new()
+    compact_encoding.uint_encode(mut body, 1)
+    compact_encoding.uint_encode(mut body, mode)
+    compact_encoding.uint_encode(mut body, id)
+    compact_encoding.arraybuffer_encode(mut body, cipher)
+    if !dht_rpc.peer_encode(mut body, peer) { return .None }
+    .Some(std.bytes.Bytes.into_vec(move body))
+}
+
+priv fn punch_envelope(
+    bytes: [u8], mode: u64, id: u64, peer: dht_rpc.Peer
+) -> Option<Vec<u8>> {
+    let reader = std.bytes.Reader.new(bytes)
+    if compact_encoding.uint_decode(mut reader) != .Some(1) ||
+        compact_encoding.uint_decode(mut reader) != .Some(mode) ||
+        compact_encoding.uint_decode(mut reader) != .Some(id) { return .None }
+    let .Some(value) = compact_encoding.arraybuffer_decode(mut reader) else { return .None }
+    if value.len() > 1024 { return .None }
+    let cipher = std.slice.to_vec(value)
+    let .Some(from) = dht_rpc.peer_decode(mut reader) else { return .None }
+    if !same_peer(from, peer) || !reader.is_empty() { return .None }
+    .Some(move cipher)
+}
+
+priv fn punch_echo(expected: [u8; 32], echo: Option<[u8; 32]>) -> bool {
+    let .Some(actual) = echo else { return false }
+    std.crypto.ct_eq_fixed(expected, actual)
+}
