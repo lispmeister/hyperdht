@@ -39,3 +39,24 @@ This API handles a single peer per socket and a direct, reachable IPv4
 route. It has no default bootstrap list, hostname resolution, NAT punching,
 migration or relay fallback. Apply endpoint policy before connecting. The
 crypto implementation and Blood runtime are experimental and unaudited.
+
+## Connecting through a rendezvous node
+
+`discovery_connect(seed, remote, local, bootstrap, deadline_ns, allow)` takes
+the same keys plus local bind and trusted seed addresses as `dht_rpc.Peer`
+values. `allow` filters every contacted peer, including bootstrap contacts
+and the server in the relay reply. Use the same end-to-end deadline for the
+lookup, handshake and subsequent I/O.
+
+The client boots a temporary Node and sends FIND_PEER to the seed, then to
+its bounded set of verified contacts if necessary. A record must contain
+the requested public key and come from a node whose ID matches its UDP
+source. The client sends PEER_HANDSHAKE through that node. The server
+address in the forwarded reply must match an IPv4 address in the server's
+authenticated Noise payload. Only that endpoint can advance the direct
+UDX stream. `client.endpoint` identifies this endpoint.
+
+The route uses one rendezvous hop and assumes both UDP endpoints are
+directly reachable. The client advertises an open firewall. The server
+must advertise the observed address in its Noise offer. This path does
+not attempt NAT traversal or carry application data through the seed.

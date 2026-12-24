@@ -1,7 +1,7 @@
 namespace hyperdht
 
 // HyperDHT 6.29.0, lib/{router,messages,connect,server}.js. Only direct
-// FROM_CLIENT (0) and REPLY (4) messages without relay addresses.
+// FROM_CLIENT (0) and REPLY (4) messages, including a one-hop reply.
 pub fn direct_handshake_encode(reply: bool, noise: [u8]) -> std.bytes.Bytes {
     let bytes = std.bytes.Bytes.new()
     compact_encoding.uint_encode(mut bytes, 0)
@@ -10,16 +10,39 @@ pub fn direct_handshake_encode(reply: bool, noise: [u8]) -> std.bytes.Bytes {
     move bytes
 }
 
-pub fn direct_handshake_decode(reply: bool, bytes: [u8]) -> Option<Vec<u8>> {
+priv struct RouteReply {
+    noise: Vec<u8>
+    server: Option<dht_rpc.Peer>
+}
+
+priv fn route_envelope(reply: bool, bytes: [u8]) -> Option<RouteReply> {
     let r = std.bytes.Reader.new(bytes)
     let .Some(flags) = compact_encoding.uint_decode(mut r) else { return .None }
     let .Some(mode) = compact_encoding.uint_decode(mut r) else { return .None }
     let expected: u64 = if reply { 4 } else { 0 }
-    if flags != 0 || mode != expected { return .None }
+    if flags > 1 || (!reply && flags != 0) || mode != expected { return .None }
     let .Some(body) = compact_encoding.arraybuffer_decode(mut r) else { return .None }
     let noise = std.slice.to_vec(body)
-    if noise.is_empty() || !r.is_empty() { return .None }
-    .Some(move noise)
+    if noise.is_empty() { return .None }
+    let server: Option<dht_rpc.Peer> = .None
+    if flags == 1 {
+        let .Some(peer) = dht_rpc.peer_decode(mut r) else { return .None }
+        if peer.port == 0 { return .None }
+        server = .Some(move peer)
+    }
+    if !r.is_empty() { return .None }
+    .Some(RouteReply { noise: move noise, server: move server })
+}
+
+pub fn direct_handshake_decode(reply: bool, bytes: [u8]) -> Option<Vec<u8>> {
+    let .Some(value) = route_envelope(reply, bytes) else { return .None }
+    if value.server.is_some() { return .None }
+    .Some(move value.noise)
+}
+
+priv struct EarlyPacket {
+    from: std.sys.SocketAddr
+    wire: std.bytes.Bytes
 }
 
 @derive(Copy)
@@ -32,6 +55,7 @@ pub linear struct DirectClient {
     pub local_id: u32
     pub remote_id: u32
     pub remote_key: [u8; 32]
+    pub endpoint: std.sys.SocketAddr
     priv transport: libudx.Transport
     priv raw: libudx.Stream
     priv secure: hyperswarm_secret_stream.Stream
@@ -53,20 +77,20 @@ priv fn direct_request(
 
 priv fn direct_response(
     peer: dht_rpc.Peer, tid: u16, data: [u8]
-) -> Option<Vec<u8>> fails { DirectError } {
+) -> Option<RouteReply> fails { DirectError } {
     let reader = std.bytes.Reader.new(data)
     let .Some(reply) = dht_rpc.response_decode(mut reader, peer) else { return .None }
     if reply.tid != tid { return .None }
     if reply.error != 0 { fail .Rejected }
     let .Some(value) = reply.value else { fail .Rejected }
-    let .Some(message) = direct_handshake_decode(true, value) else { fail .Rejected }
+    let .Some(message) = route_envelope(true, value) else { fail .Rejected }
     .Some(move message)
 }
 
 priv fn direct_wait(
     socket: std.os.Fd, endpoint: std.sys.SocketAddr, peer: dht_rpc.Peer, request: [u8],
-    tid: u16, local_id: u32, mut early: Vec<std.bytes.Bytes>, deadline_ns: u64
-) -> Vec<u8> needs { std.sys.Clock, std.sys.Net } fails { DirectError, std.sys.IoError } {
+    tid: u16, local_id: u32, mut early: Vec<EarlyPacket>, deadline_ns: u64
+) -> RouteReply needs { std.sys.Clock, std.sys.Net } fails { DirectError, std.sys.IoError } {
     let input = std.bytes.Bytes.with_capacity(65535)
     let attempts: u64 = 0
     let sent: u64 = 0
@@ -89,26 +113,27 @@ priv fn direct_wait(
                 continue
             }
         }
-        if info.addr != endpoint || input.is_empty() { continue }
+        if input.is_empty() { continue }
         // The server can send its stream header before its handshake reply.
         if input.byte(0) == 0xff {
             if early.len() < 4 && input.len() >= 20 && input.len() <= 2048 &&
                 std.bytes.load_u32_le(input, 4) == local_id {
                 let copy = std.bytes.Bytes.new()
                 copy.push_bytes(input)
-                early.push(move copy)
+                early.push(EarlyPacket { from: info.addr, wire: move copy })
             }
             continue
         }
-        if input.len() > 4096 { continue }
+        if info.addr != endpoint || input.len() > 4096 { continue }
         if direct_response(peer, tid, input)? is .Some(message) { return move message }
     }
 }
 
 priv fn direct_bind(
     endpoint: std.sys.SocketAddr, peer: dht_rpc.Peer, request: [u8],
-    tid: u16, local_id: u32, mut early: Vec<std.bytes.Bytes>, mut response: Vec<u8>, deadline_ns: u64
-) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { DirectError, std.sys.IoError } {
+    tid: u16, local_id: u32, mut early: Vec<EarlyPacket>, mut response: RouteReply, deadline_ns: u64,
+    relayed: bool, allow: dht_rpc.Peer -> bool
+) -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock } fails { DirectError, std.sys.IoError } {
     let local = if peer.host == "127.0.0.1" {
         std.sys.SocketAddr.localhost(0)
     } else {
@@ -118,7 +143,13 @@ priv fn direct_bind(
     errdefer std.sys.Net.close_quiet(move socket)
     std.sys.Net.set_nonblocking(socket, true)?
     response = direct_wait(socket, endpoint, peer, request, tid, local_id, mut early, deadline_ns)?
-    move socket
+    if response.server.is_some() != relayed { fail .Rejected }
+    if response.server is .Some(server) {
+        if !allow(server) { fail .Rejected }
+        let .Ok(ip) = try std.sys.Ipv4Addr.parse(server.host) else { fail .Rejected }
+        return (move socket, std.sys.SocketAddr.v4(ip, server.port))
+    }
+    (move socket, endpoint)
 }
 
 priv fn direct_features(payload: NoisePayload) -> Option<UdxInfo> {
@@ -136,6 +167,22 @@ pub fn direct_connect(
 ) -> DirectClient needs { std.sys.Random, std.sys.Net, std.sys.Clock }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
+    connect_route(seed, remote, peer, deadline_ns, false, { _ => false })?
+}
+
+priv fn offered_endpoint(payload: NoisePayload, server: dht_rpc.Peer) -> bool {
+    for address in payload.addresses4 {
+        if address.port == server.port && address.host == server.host { return true }
+    }
+    false
+}
+
+priv fn connect_route(
+    seed: [u8; 32], remote: [u8; 32], peer: dht_rpc.Peer, deadline_ns: u64,
+    relayed: bool, allow: dht_rpc.Peer -> bool
+) -> DirectClient needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
     if peer.port == 0 { fail .InvalidEndpoint }
     let .Ok(ip) = try std.sys.Ipv4Addr.parse(peer.host) else { fail .InvalidEndpoint }
     let endpoint = std.sys.SocketAddr.v4(ip, peer.port)
@@ -145,19 +192,26 @@ pub fn direct_connect(
     let tid = std.bytes.load_u16_le(random, 4)
     let session = Noise.start(seed, .Some(remote))?
     defer Noise.wipe(move session)
-    let payload = NoisePayload.new(0, 0)
+    // A routed connection here assumes our UDP socket is directly reachable.
+    let payload = NoisePayload.new(0, if relayed { 1 } else { 0 })
     payload.udx = .Some(UdxInfo { version: 1, id: local_id.to_u64(), seq: 0, reusable_socket: false })
     payload.secret_stream = .Some(SecretStreamInfo { version: 1 })
     let .Some(flight) = session.send(payload) else { fail .Rejected }
     let request = direct_request(peer, remote, tid, flight)?
-    let early: Vec<std.bytes.Bytes> = []
-    let response: Vec<u8> = []
-    let socket = direct_bind(endpoint, peer, request, tid, local_id, mut early, mut response, deadline_ns)?
-    let transport = libudx.transport_adopt(move socket, endpoint)?
+    let early: Vec<EarlyPacket> = []
+    let response = RouteReply { noise: [], server: .None }
+    let (socket, server_addr) = direct_bind(endpoint, peer, request, tid, local_id, mut early, mut response,
+        deadline_ns, relayed, allow)?
+    let transport = libudx.transport_adopt(move socket, server_addr)?
     errdefer libudx.transport_close(move transport)
-    let .Some(reply) = session.recv(response) else { fail .Rejected }
+    let .Some(reply) = session.recv(response.noise) else { fail .Rejected }
     let .Some(key) = session.peer() else { fail .Rejected }
     if !std.crypto.ct_eq_fixed(remote, key) { fail .Rejected }
+    // The address in the outer envelope is supplied by the rendezvous node.
+    // Require the authenticated Noise payload to bind the same endpoint.
+    if response.server is .Some(server) {
+        if !offered_endpoint(reply, server) { fail .Rejected }
+    }
     let .Some(udx) = direct_features(reply) else { fail .Rejected }
     let tx: [u8; 32] = [0; 32]
     let rx: [u8; 32] = [0; 32]
@@ -173,10 +227,12 @@ pub fn direct_connect(
     let raw = libudx.stream_new(local_id, remote_id, 0, udx.seq.to_u32())
     let now = std.sys.Clock.now()
     if now >= deadline_ns { fail .TimedOut }
-    for packet in early { let _ = libudx.stream_receive(mut raw, packet, now / 1000000) }
+    for packet in early {
+        if packet.from == server_addr { let _ = libudx.stream_receive(mut raw, packet.wire, now / 1000000) }
+    }
     if !libudx.stream_write(mut raw, opening) { fail .Disconnected }
     DirectClient {
-        local_id, remote_id, remote_key: key,
+        local_id, remote_id, remote_key: key, endpoint: server_addr,
         transport: move transport, raw: move raw, secure: move secure, read_done: false
     }
 }

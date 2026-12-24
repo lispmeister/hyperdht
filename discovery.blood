@@ -1,0 +1,60 @@
+namespace hyperdht
+
+// A FIND_PEER result names the forwarding node. The server address arrives
+// separately, in a relayed handshake reply and the authenticated Noise payload.
+priv fn peer_matches(reply: dht_rpc.Response, remote: [u8; 32]) -> bool {
+    if reply.error != 0 || reply.id.is_none() { return false }
+    let .Some(value) = reply.value else { return false }
+    let reader = std.bytes.Reader.new(value)
+    let .Some(record) = peer_decode(mut reader) else { return false }
+    reader.is_empty() && record.public_key.view_of() == remote[..]
+}
+
+priv fn check_budget(deadline_ns: u64) needs { std.sys.Clock } fails { DirectError } {
+    if std.sys.Clock.now() >= deadline_ns { fail .TimedOut }
+}
+
+priv fn resolve_peer(
+    local: dht_rpc.Peer, bootstrap: dht_rpc.Peer, remote: [u8; 32],
+    deadline_ns: u64, allow: dht_rpc.Peer -> bool
+) -> dht_rpc.Peer needs { std.sys.Net, std.sys.Random, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.os.Errno }
+{
+    check_budget(deadline_ns)?
+    if bootstrap.port == 0 || !allow(bootstrap) { fail .InvalidEndpoint }
+    let .Some(target) = find_peer_target(remote) else { fail .Rejected }
+    let node = Node.bind(local)?
+    defer Node.close(move node)
+    node.set_deadline(deadline_ns)
+    let ready = node.bootstrap(bootstrap, allow)?
+    check_budget(deadline_ns)?
+    if !ready { fail .Rejected }
+    let seed_result = node.lookup(bootstrap, target, true)?
+    check_budget(deadline_ns)?
+    if seed_result is .Some(reply) {
+        if peer_matches(reply, remote) { return destination(bootstrap) }
+    }
+    // Search only the bounded set of contacts verified during bootstrap.
+    for peer in node.closest(target) {
+        if peer.host == bootstrap.host && peer.port == bootstrap.port { continue }
+        if peer.port == 0 || !allow(peer) { continue }
+        let result = node.lookup(peer, target, true)?
+        check_budget(deadline_ns)?
+        if result is .Some(reply) {
+            if peer_matches(reply, remote) { return destination(peer) }
+        }
+    }
+    fail .Rejected
+}
+
+/// Resolve a public key via a trusted rendezvous seed and connect to a
+/// directly reachable server. Apply allow to every contacted IPv4 endpoint.
+pub fn discovery_connect(
+    seed: [u8; 32], remote: [u8; 32], local: dht_rpc.Peer, bootstrap: dht_rpc.Peer,
+    deadline_ns: u64, allow: dht_rpc.Peer -> bool
+) -> DirectClient needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let route = resolve_peer(local, bootstrap, remote, deadline_ns, allow)?
+    connect_route(seed, remote, route, deadline_ns, true, allow)?
+}

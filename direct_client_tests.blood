@@ -48,7 +48,7 @@ test "direct: response transaction, server errors and missing noise" {
     let envelope = direct_handshake_encode(true, b"response")
     reply.value = .Some(std.bytes.Bytes.into_vec(move envelope))
     assert dht_rpc.response_encode(mut wire, reply)
-    assert direct_response(from, 23, wire)?.get()?.view_of() == b"response"
+    assert direct_response(from, 23, wire)?.get()?.noise.view_of() == b"response"
     reply.error = 2
     wire.clear()
     assert dht_rpc.response_encode(mut wire, reply)
@@ -80,4 +80,43 @@ test "direct: require successful v1 UDX and secret stream negotiation" {
     udx.seq = 0x100000000
     reply.udx = .Some(udx)
     assert direct_features(reply).is_none()
+}
+
+test "rendezvous: check the forwarded address against the authenticated offer" {
+    let wire = direct_handshake_encode(true, b"reply")
+    wire.set(0, 1)
+    assert compact_encoding.ipv4_address_encode(mut wire, "127.0.0.1", 1234)
+    assert direct_handshake_decode(true, wire).is_none()
+    let route = route_envelope(true, wire).get()?
+    let server = route.server.get()?
+    assert server.host == "127.0.0.1" && server.port == 1234
+    let offer = NoisePayload.new(0, 1)
+    offer.addresses4.push(Address { host: "127.0.0.1", port: 4321 })
+    assert !offered_endpoint(offer, server)
+    offer.addresses4.push(Address { host: "127.0.0.1", port: 1234 })
+    assert offered_endpoint(offer, server)
+    for i in 0..wire.len() {
+        assert route_envelope(true, wire.view_range(0, i)).is_none()
+    }
+    wire.set(0, 3)
+    assert route_envelope(true, wire).is_none()
+    wire.set(0, 1)
+    wire.push_byte(0)
+    assert route_envelope(true, wire).is_none()
+}
+
+test "rendezvous: require FIND_PEER result with expected public key and verified source ID" {
+    let to = dht_rpc.Peer { host: "127.0.0.1", port: 1234 }
+    let reply = dht_rpc.Response.new(42, move to)
+    let key: [u8; 32] = [7; 32]
+    let record = PeerRecord { public_key: std.slice.to_vec(key), relay_addresses: [] }
+    let data = std.bytes.Bytes.new()
+    assert peer_encode(mut data, record)
+    reply.value = .Some(std.bytes.Bytes.into_vec(move data))
+    assert !peer_matches(reply, key)
+    reply.id = .Some(std.slice.to_vec([1u8; 32]))
+    assert peer_matches(reply, key)
+    assert !peer_matches(reply, [8; 32])
+    reply.error = 1
+    assert !peer_matches(reply, key)
 }
