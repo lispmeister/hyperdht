@@ -81,9 +81,18 @@ Read `remote_key` for the authenticated sender identity and call
 the socket to this one stream. On error the listener closes. Rebind the
 same port for another peer after closing the previous stream.
 
-This is a single-connection listener. It does not publish an announcement
-or service overlapping clients. If the handshake reply is lost after the
-socket switches to UDX, the initiating peer may need to reconnect.
+To service other connections while waiting, put the listener in an
+`Option<DirectListener>` and call `direct_accept_poll(mut waiting, seed,
+deadline_ns, allow, authorize)`. A turn reads at most 16 datagrams.
+On `.None` the listener remains in `waiting`. Success and failure consume
+the listener. On cancellation close any remaining listener.
+
+This single-connection listener does not publish an announcement or serve
+overlapping clients. Keep pumping the accepted stream during socket handoff.
+For up to one second, it replays the original direct handshake reply to
+at most two byte-identical retries from the accepted UDP endpoint. Receiving
+the first valid UDX packet ends replay early. Forwarded handshakes never
+use this cache.
 
 ## Paired UDX streams
 

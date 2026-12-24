@@ -4,6 +4,7 @@ namespace hyperdht
 pub linear struct DirectListener {
     pub port: u16
     priv socket: std.os.Fd
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 pub fn direct_listen(local: dht_rpc.Peer) -> DirectListener needs { std.sys.Net } fails { std.sys.IoError } {
@@ -22,19 +23,25 @@ pub fn direct_listener_close(move listener: DirectListener) needs { std.sys.Net 
 
 priv fn reply_direct(
     listener: DirectListener, addr: std.sys.SocketAddr, peer: dht_rpc.Peer, tid: u16, move data: Vec<u8>
-) needs { std.sys.Net } fails { std.sys.IoError } {
+) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, DirectError } {
     let response = dht_rpc.Response.new(tid, destination(peer))
     if !data.is_empty() { response.value = .Some(move data) }
     let out = std.bytes.Bytes.new()
-    if dht_rpc.response_encode(mut out, response) {
-        let _ = std.sys.Net.send_to(listener.socket, addr, out)?
-    }
+    if !dht_rpc.response_encode(mut out, response) { fail .InvalidEndpoint }
+    let _ = std.sys.Net.send_to(listener.socket, addr, out)?
+    move out
 }
 
 priv fn matches_target(req: dht_rpc.Request, target: [u8; 32]) -> bool {
     if req.internal || req.token.is_some() { return false }
     let .Some(actual) = req.target else { return false }
     actual.view_of() == target[..]
+}
+
+priv struct DirectReply {
+    request: std.bytes.Bytes
+    response: std.bytes.Bytes
+    until_ms: u64
 }
 
 priv linear struct Accepted {
@@ -45,46 +52,49 @@ priv linear struct Accepted {
     remote_key: [u8; 32]
     raw: libudx.Stream
     secure: hyperswarm_secret_stream.Stream
+    handoff: Option<DirectReply> = .None
 }
 
-priv fn accept_handshake(
+priv linear enum AcceptTurn { Waiting(DirectListener), Ready(Accepted) }
+
+priv fn accept_turn(
     move listener: DirectListener, seed: [u8; 32], deadline_ns: u64,
     allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool, via: Option<Forwarder>
-) -> Accepted needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+) -> AcceptTurn needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
     errdefer direct_listener_close(move listener)
-    let public = std.crypto.ed25519_public(seed)
-    let target = hypercore_crypto.hash(public)?
-    let input = std.bytes.Bytes.with_capacity(65535)
-    loop {
+    // Bound each turn so a second listener or an existing control stream
+    // can run even if this port is continuously readable.
+    for _ in 0..16 {
         check_budget(deadline_ns)?
-        input.clear()
-        let received = try std.sys.Net.recv_from(listener.socket, mut input, 65535)
+        listener.input.clear()
+        let received = try std.sys.Net.recv_from(listener.socket, mut listener.input, 65535)
         let info = match move received {
             .Ok(info) => info,
             .Err(err) => {
                 if !err.is_interrupted() && err.kind != .WouldBlock { fail move err }
-                std.sys.Clock.sleep(std.time.millis(1))
-                continue
+                return .Waiting(move listener)
             }
         }
-        if input.len() > 4096 { continue }
+        if listener.input.len() > 4096 { continue }
         let .V4 { ip, port } = info.addr else { continue }
         let from = dht_rpc.Peer { host: ip.text(), port }
         if port == 0 { continue }
         if via is .Some(route) {
             if !same_peer(route.bootstrap, from) { continue }
         } else if !allow(from) { continue }
-        let reader = std.bytes.Reader.new(input)
+        let reader = std.bytes.Reader.new(listener.input)
         let .Some(req) = dht_rpc.request_decode(mut reader, from) else { continue }
+        let public = std.crypto.ed25519_public(seed)
+        let target = hypercore_crypto.hash(public)?
         if !matches_target(req, target) { continue }
         // HyperDHT.connect performs FIND_PEER at a supplied address first.
         if via.is_none() && req.command == FIND_PEER {
             let record = PeerRecord { public_key: std.slice.to_vec(public), relay_addresses: [] }
             let data = std.bytes.Bytes.new()
             if peer_encode(mut data, record) {
-                reply_direct(listener, info.addr, from, req.tid, std.bytes.Bytes.into_vec(move data))?
+                let _ = reply_direct(listener, info.addr, from, req.tid, std.bytes.Bytes.into_vec(move data))?
             }
             continue
         }
@@ -119,19 +129,65 @@ priv fn accept_handshake(
         }
         let .Some(message) = session.send(response) else { fail .Rejected }
         check_budget(deadline_ns)?
-        if via is .Some(route) {
+        let response: Option<std.bytes.Bytes> = if via is .Some(route) {
             forward_reply(listener.socket, info.addr, req.tid, route, offer.peer, target, message)?
+            .None
         } else {
             let encoded = direct_handshake_encode(true, message)
-            reply_direct(listener, info.addr, from, req.tid, std.bytes.Bytes.into_vec(move encoded))?
+            .Some(reply_direct(listener, info.addr, from, req.tid, std.bytes.Bytes.into_vec(move encoded))?)
         }
         if !allowed { fail .Rejected }
         let (raw, secure) = direct_state(mut session, false, local_id, udx, deadline_ns)?
-        let DirectListener { socket, .. } = listener
-        return Accepted {
+        let DirectListener { socket, input, .. } = listener
+        // Only a direct requester shares the UDX peer endpoint. Forwarded
+        // replies go to the rendezvous node and are never cached here.
+        let handoff: Option<DirectReply> = .None
+        if move response is .Some(wire) {
+            handoff = .Some(DirectReply { request: move input, response: move wire, until_ms: now_ms() + 1000 })
+        }
+        return .Ready(Accepted {
             socket: move socket, endpoint,
             local_id, remote_id: udx.id.to_u32(), remote_key: key,
-            raw: move raw, secure: move secure
+            raw: move raw, secure: move secure, handoff: move handoff
+        })
+    }
+    .Waiting(move listener)
+}
+
+priv fn accept_handshake(
+    move listener: DirectListener, seed: [u8; 32], deadline_ns: u64,
+    allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool, via: Option<Forwarder>
+) -> Accepted needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    loop (current: DirectListener = move listener) {
+        let turn = accept_turn(move current, seed, deadline_ns, allow, authorize, via)?
+        match move turn {
+            .Ready(client) => return move client,
+            .Waiting(next) => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move next)
+            }
+        }
+    }
+}
+
+/// One bounded, nonblocking accept turn. The listener remains in waiting
+/// on idle, and is consumed on success or error. Close it on cancellation.
+pub fn direct_accept_poll(
+    mut waiting: Option<DirectListener>, seed: [u8; 32], deadline_ns: u64,
+    allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool
+) -> Option<DirectClient> needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let .Some(listener) = waiting.take() else { fail .InvalidEndpoint }
+    let turn = accept_turn(move listener, seed, deadline_ns, allow, authorize, .None)?
+    match move turn {
+        .Ready(client) => .Some(adopt_accepted(move client)?),
+        .Waiting(next) => {
+            let old = std.mem.replace(mut waiting, .Some(move next))
+            if move old is .Some(extra) { direct_listener_close(move extra) }
+            .None
         }
     }
 }
@@ -151,9 +207,12 @@ pub fn direct_accept(
 priv fn adopt_accepted(move result: Accepted) -> DirectClient
     needs { std.sys.Net } fails { std.sys.IoError }
 {
-    let Accepted { socket, endpoint, local_id, remote_id, remote_key, raw, secure } = move result
+    let Accepted { socket, endpoint, local_id, remote_id, remote_key, raw, secure, handoff } = move result
     errdefer hyperswarm_secret_stream.wipe(move secure)
     let transport = libudx.transport_adopt(move socket, endpoint)?
+    if move handoff is .Some(reply) {
+        let _ = libudx.transport_handoff(mut transport, reply.request, reply.response, reply.until_ms)
+    }
     DirectClient {
         local_id, remote_id, remote_key, endpoint,
         transport: move transport, raw: move raw, secure: move secure, read_done: false, buffered: []
