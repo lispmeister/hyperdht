@@ -49,7 +49,7 @@ priv linear struct Accepted {
 
 priv fn accept_handshake(
     move listener: DirectListener, seed: [u8; 32], deadline_ns: u64,
-    allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool
+    allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool, via: Option<Forwarder>
 ) -> Accepted needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
@@ -72,12 +72,15 @@ priv fn accept_handshake(
         if input.len() > 4096 { continue }
         let .V4 { ip, port } = info.addr else { continue }
         let from = dht_rpc.Peer { host: ip.text(), port }
-        if port == 0 || !allow(from) { continue }
+        if port == 0 { continue }
+        if via is .Some(route) {
+            if !same_peer(route.bootstrap, from) { continue }
+        } else if !allow(from) { continue }
         let reader = std.bytes.Reader.new(input)
         let .Some(req) = dht_rpc.request_decode(mut reader, from) else { continue }
         if !matches_target(req, target) { continue }
         // HyperDHT.connect performs FIND_PEER at a supplied address first.
-        if req.command == FIND_PEER {
+        if via.is_none() && req.command == FIND_PEER {
             let record = PeerRecord { public_key: std.slice.to_vec(public), relay_addresses: [] }
             let data = std.bytes.Bytes.new()
             if peer_encode(mut data, record) {
@@ -87,28 +90,46 @@ priv fn accept_handshake(
         }
         if req.command != 0 { continue }
         let .Some(body) = req.value else { continue }
-        let .Some(flight) = direct_handshake_decode(false, body) else { continue }
+        let offer = if via is .Some(route) {
+            if req.id.is_none() || !same_peer(req.to, route.local) { continue }
+            let .Some(forwarded) = forwarded_request(body) else { continue }
+            if !allow(forwarded.peer) { continue }
+            move forwarded
+        } else {
+            let .Some(flight) = direct_handshake_decode(false, body) else { continue }
+            Forwarded { noise: move flight, peer: destination(from) }
+        }
+        let .Ok(client_ip) = try std.sys.Ipv4Addr.parse(offer.peer.host) else { continue }
+        let endpoint = std.sys.SocketAddr.v4(client_ip, offer.peer.port)
         let session = Noise.start(seed, .None)?
         defer Noise.wipe(move session)
-        let .Some(payload) = session.recv(flight) else { continue }
+        let .Some(payload) = session.recv(offer.noise) else { continue }
         let .Some(key) = session.peer() else { continue }
         let .Some(udx) = direct_features(payload) else { continue }
+        if via.is_some() && !offered_endpoint(payload, offer.peer) { continue }
         let allowed = authorize(key)
         let local_id = std.bytes.load_u32_le(hypercore_crypto.random_bytes(4)?, 0)
         let response = NoisePayload.new(if allowed { 0 } else { 1 }, 1)
+        if via is .Some(route) {
+            response.addresses4.push(Address { host: route.local.host.clone(), port: route.local.port })
+        }
         if allowed {
             response.udx = .Some(UdxInfo { version: 1, reusable_socket: false, id: local_id.to_u64(), seq: 0 })
             response.secret_stream = .Some(SecretStreamInfo { version: 1 })
         }
         let .Some(message) = session.send(response) else { fail .Rejected }
-        let encoded = direct_handshake_encode(true, message)
         check_budget(deadline_ns)?
-        reply_direct(listener, info.addr, from, req.tid, std.bytes.Bytes.into_vec(move encoded))?
+        if via is .Some(route) {
+            forward_reply(listener, info.addr, req.tid, route, offer.peer, target, message)?
+        } else {
+            let encoded = direct_handshake_encode(true, message)
+            reply_direct(listener, info.addr, from, req.tid, std.bytes.Bytes.into_vec(move encoded))?
+        }
         if !allowed { fail .Rejected }
         let (raw, secure) = direct_state(mut session, false, local_id, udx, deadline_ns)?
         let DirectListener { socket, .. } = listener
         return Accepted {
-            socket: move socket, endpoint: info.addr,
+            socket: move socket, endpoint,
             local_id, remote_id: udx.id.to_u32(), remote_key: key,
             raw: move raw, secure: move secure
         }
@@ -123,7 +144,13 @@ pub fn direct_accept(
 ) -> DirectClient needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
-    let result = accept_handshake(move listener, seed, deadline_ns, allow, authorize)?
+    let result = accept_handshake(move listener, seed, deadline_ns, allow, authorize, .None)?
+    adopt_accepted(move result)?
+}
+
+priv fn adopt_accepted(move result: Accepted) -> DirectClient
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
     let Accepted { socket, endpoint, local_id, remote_id, remote_key, raw, secure } = move result
     errdefer hyperswarm_secret_stream.wipe(move secure)
     let transport = libudx.transport_adopt(move socket, endpoint)?

@@ -56,5 +56,5 @@ pub fn discovery_connect(
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
     let route = resolve_peer(local, bootstrap, remote, deadline_ns, allow)?
-    connect_route(seed, remote, route, deadline_ns, true, allow)?
+    connect_route(seed, remote, route, deadline_ns, local.host, allow)?
 }

@@ -177,19 +177,27 @@ pub fn Node.publish(
     move relays: Vec<Address>, remove: bool
 ) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(reply) = node.lookup(peer, target, false)? else { return false }
-    if reply.error != 0 { return false }
-    let .Some(token) = move reply.token else { return false }
-    let .Some(id) = move reply.id else { return false }
+    let .Some(request) = signed_publish(peer, target, pair, move relays, remove, move reply) else { return false }
+    let .Some(ack) = node.call(move request)? else { return false }
+    ack.error == 0 && ack.id.is_some()
+}
+
+priv fn signed_publish(
+    peer: dht_rpc.Peer, target: [u8; 32], pair: hypercore_crypto.KeyPair,
+    move relays: Vec<Address>, remove: bool, move reply: dht_rpc.Response
+) -> Option<dht_rpc.Request> {
+    if reply.error != 0 { return .None }
+    let .Some(token) = move reply.token else { return .None }
+    let .Some(id) = move reply.id else { return .None }
     let command = if remove { UNANNOUNCE } else { ANNOUNCE }
     let record = PeerRecord { public_key: std.slice.to_vec(pair.public_key()), relay_addresses: move relays }
     let value = Announce.new(move record)
-    if !sign_announce(mut value, command, target, token, id, pair) { return false }
+    if !sign_announce(mut value, command, target, token, id, pair) { return .None }
     let bytes = std.bytes.Bytes.new()
-    if !announce_encode(mut bytes, value) { return false }
+    if !announce_encode(mut bytes, value) { return .None }
     let request = dht_rpc.Request.new(0, destination(peer), false, command)
     request.target = .Some(std.slice.to_vec(target))
     request.token = .Some(move token)
     request.value = .Some(std.slice.to_vec(bytes.view_of()))
-    let .Some(ack) = node.call(move request)? else { return false }
-    ack.error == 0 && ack.id.is_some()
+    .Some(move request)
 }

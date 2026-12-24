@@ -131,11 +131,17 @@ priv fn direct_wait(
 }
 
 priv fn direct_bind(
-    endpoint: std.sys.SocketAddr, peer: dht_rpc.Peer, request: [u8],
+    endpoint: std.sys.SocketAddr, peer: dht_rpc.Peer, remote: [u8; 32], mut session: Noise,
     tid: u16, local_id: u32, mut early: Vec<EarlyPacket>, mut response: RouteReply, deadline_ns: u64,
-    relayed: bool, allow: dht_rpc.Peer -> bool
-) -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock } fails { DirectError, std.sys.IoError } {
-    let local = if peer.host == "127.0.0.1" {
+    bind_host: str, allow: dht_rpc.Peer -> bool
+) -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.crypto.Blake2bError }
+{
+    let relayed = !bind_host.is_empty()
+    let local = if relayed {
+        let .Ok(ip) = try std.sys.Ipv4Addr.parse(bind_host) else { fail .InvalidEndpoint }
+        std.sys.SocketAddr.v4(ip, 0)
+    } else if peer.host == "127.0.0.1" {
         std.sys.SocketAddr.localhost(0)
     } else {
         std.sys.SocketAddr.unspecified(0)
@@ -143,6 +149,16 @@ priv fn direct_bind(
     let socket = std.sys.bind_udp(local)?
     errdefer std.sys.Net.close_quiet(move socket)
     std.sys.Net.set_nonblocking(socket, true)?
+    // A routed connection here assumes our UDP socket is directly reachable.
+    let payload = NoisePayload.new(0, if relayed { 1 } else { 0 })
+    payload.udx = .Some(UdxInfo { version: 1, id: local_id.to_u64(), seq: 0, reusable_socket: false })
+    payload.secret_stream = .Some(SecretStreamInfo { version: 1 })
+    if relayed {
+        let port = std.sys.Net.local_port(socket)?
+        payload.addresses4.push(Address { host: bind_host.clone(), port })
+    }
+    let .Some(flight) = session.send(payload) else { fail .Rejected }
+    let request = direct_request(peer, remote, tid, flight)?
     response = direct_wait(socket, endpoint, peer, request, tid, local_id, mut early, deadline_ns)?
     if response.server.is_some() != relayed { fail .Rejected }
     if response.server is .Some(server) {
@@ -168,7 +184,7 @@ pub fn direct_connect(
 ) -> DirectClient needs { std.sys.Random, std.sys.Net, std.sys.Clock }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
-    connect_route(seed, remote, peer, deadline_ns, false, { _ => false })?
+    connect_route(seed, remote, peer, deadline_ns, "", { _ => false })?
 }
 
 priv fn offered_endpoint(payload: NoisePayload, server: dht_rpc.Peer) -> bool {
@@ -180,7 +196,7 @@ priv fn offered_endpoint(payload: NoisePayload, server: dht_rpc.Peer) -> bool {
 
 priv fn connect_route(
     seed: [u8; 32], remote: [u8; 32], peer: dht_rpc.Peer, deadline_ns: u64,
-    relayed: bool, allow: dht_rpc.Peer -> bool
+    bind_host: str, allow: dht_rpc.Peer -> bool
 ) -> DirectClient needs { std.sys.Random, std.sys.Net, std.sys.Clock }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
@@ -193,16 +209,10 @@ priv fn connect_route(
     let tid = std.bytes.load_u16_le(random, 4)
     let session = Noise.start(seed, .Some(remote))?
     defer Noise.wipe(move session)
-    // A routed connection here assumes our UDP socket is directly reachable.
-    let payload = NoisePayload.new(0, if relayed { 1 } else { 0 })
-    payload.udx = .Some(UdxInfo { version: 1, id: local_id.to_u64(), seq: 0, reusable_socket: false })
-    payload.secret_stream = .Some(SecretStreamInfo { version: 1 })
-    let .Some(flight) = session.send(payload) else { fail .Rejected }
-    let request = direct_request(peer, remote, tid, flight)?
     let early: Vec<EarlyPacket> = []
     let response = RouteReply { noise: [], server: .None }
-    let (socket, server_addr) = direct_bind(endpoint, peer, request, tid, local_id, mut early, mut response,
-        deadline_ns, relayed, allow)?
+    let (socket, server_addr) = direct_bind(endpoint, peer, remote, mut session, tid, local_id, mut early, mut response,
+        deadline_ns, bind_host, allow)?
     let transport = libudx.transport_adopt(move socket, server_addr)?
     errdefer libudx.transport_close(move transport)
     let .Some(reply) = session.recv(response.noise) else { fail .Rejected }

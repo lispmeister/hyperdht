@@ -1,0 +1,131 @@
+namespace hyperdht
+
+priv struct Forwarder {
+    local: dht_rpc.Peer
+    bootstrap: dht_rpc.Peer
+    public_key: [u8; 32]
+}
+
+pub linear struct AnnouncedListener {
+    pub port: u16
+    priv direct: DirectListener
+    priv route: Forwarder
+}
+
+priv fn same_peer(a: dht_rpc.Peer, b: dht_rpc.Peer) -> bool {
+    a.port == b.port && a.host == b.host
+}
+
+// Issue a DHT request as an ephemeral client. Do not claim to be a long-lived
+// routing node when this socket will immediately switch to a UDX connection.
+priv fn register_call(
+    mut socket: dht_rpc.Socket, local: dht_rpc.Peer, request: dht_rpc.Request, deadline_ns: u64
+) -> dht_rpc.Response needs { std.sys.Net, std.sys.Clock } fails { DirectError, std.sys.IoError } {
+    check_budget(deadline_ns)?
+    if !socket.send_request(request, now_ms())? { fail .InvalidEndpoint }
+    loop {
+        check_budget(deadline_ns)?
+        if socket.poll(now_ms())? is .Some(event) {
+            match move event {
+                .Request(_, _) => continue,
+                .Timeout(_, _) => fail .TimedOut,
+                .Response(from, reply) => {
+                    if !same_peer(from, request.to) || reply.tid != request.tid || reply.id.is_none() ||
+                        reply.error != 0 || !same_peer(reply.to, local) { fail .Rejected }
+                    return move reply
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Self-announce at one explicit bootstrap node. The same socket must be
+/// reachable at the address observed by the node and authenticated in Noise.
+pub fn announced_listen(
+    seed: [u8; 32], local: dht_rpc.Peer, bootstrap: dht_rpc.Peer, deadline_ns: u64
+) -> AnnouncedListener needs { std.sys.Net, std.sys.Random, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    check_budget(deadline_ns)?
+    if local.host == "0.0.0.0" || bootstrap.port == 0 { fail .InvalidEndpoint }
+    let socket = dht_rpc.Socket.bind(local)?
+    errdefer dht_rpc.Socket.close(move socket)
+    let port = socket.port()?
+    let bound = dht_rpc.Peer { host: local.host.clone(), port }
+    let copy = seed
+    let pair = hypercore_crypto.KeyPair.from_seed(mut copy)
+    defer hypercore_crypto.KeyPair.wipe(move pair)
+    let public_key = pair.public_key()
+    let target = hypercore_crypto.hash(public_key)?
+    let tid = std.bytes.load_u16_le(hypercore_crypto.random_bytes(2)?, 0)
+    let query = dht_rpc.Request.new(tid, destination(bootstrap), false, FIND_PEER)
+    query.target = .Some(std.slice.to_vec(target))
+    let token = register_call(mut socket, bound, query, deadline_ns)?
+    let .Some(request) = signed_publish(bootstrap, target, pair, [], false, move token) else { fail .Rejected }
+    request.tid = tid.wrapping_add(1)
+    let _ = register_call(mut socket, bound, request, deadline_ns)?
+    let direct = DirectListener { port, socket: dht_rpc.Socket.release(move socket) }
+    let route = Forwarder { local: move bound, bootstrap: destination(bootstrap), public_key }
+    AnnouncedListener { port, direct: move direct, route: move route }
+}
+
+pub fn announced_listener_close(move listener: AnnouncedListener) needs { std.sys.Net } {
+    let AnnouncedListener { direct, .. } = move listener
+    direct_listener_close(move direct)
+}
+
+/// Consume an announced listener and accept one forwarded FROM_RELAY (2)
+/// request. Only the authenticated client endpoint can send stream traffic.
+pub fn announced_accept(
+    move listener: AnnouncedListener, seed: [u8; 32], deadline_ns: u64,
+    allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool
+) -> DirectClient needs { std.sys.Net, std.sys.Random, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    if listener.route.public_key != std.crypto.ed25519_public(seed) {
+        announced_listener_close(move listener)
+        fail .Rejected
+    }
+    let AnnouncedListener { direct, route, .. } = move listener
+    let forwarder: Option<Forwarder> = .Some(move route)
+    let result = accept_handshake(move direct, seed, deadline_ns, allow, authorize, forwarder)?
+    adopt_accepted(move result)?
+}
+
+priv struct Forwarded {
+    noise: Vec<u8>
+    peer: dht_rpc.Peer
+}
+
+// lib/router.js forwards the original observed client over a separate RPC.
+// Its mode and flag differ from the final reply seen by the client.
+priv fn forwarded_request(data: [u8]) -> Option<Forwarded> {
+    let reader = std.bytes.Reader.new(data)
+    if compact_encoding.uint_decode(mut reader) != .Some(1) { return .None }
+    if compact_encoding.uint_decode(mut reader) != .Some(2) { return .None }
+    let .Some(body) = compact_encoding.arraybuffer_decode(mut reader) else { return .None }
+    let noise = std.slice.to_vec(body)
+    let .Some(peer) = dht_rpc.peer_decode(mut reader) else { return .None }
+    if noise.is_empty() || peer.port == 0 || !reader.is_empty() { return .None }
+    .Some(Forwarded { noise: move noise, peer: move peer })
+}
+
+// Reply with a FROM_SERVER (1) request carrying the client's address. The
+// rendezvous node turns it into a REPLY (4) naming the observed server.
+priv fn forward_reply(
+    listener: DirectListener, addr: std.sys.SocketAddr, tid: u16, route: Forwarder,
+    client: dht_rpc.Peer, target: [u8; 32], noise: [u8]
+) needs { std.sys.Net } fails { DirectError, std.sys.IoError } {
+    let body = std.bytes.Bytes.new()
+    compact_encoding.uint_encode(mut body, 1)
+    compact_encoding.uint_encode(mut body, 1)
+    compact_encoding.arraybuffer_encode(mut body, noise)
+    if !dht_rpc.peer_encode(mut body, client) { fail .InvalidEndpoint }
+    let request = dht_rpc.Request.new(tid, destination(route.bootstrap), false, 0)
+    request.target = .Some(std.slice.to_vec(target))
+    request.value = .Some(std.bytes.Bytes.into_vec(move body))
+    let wire = std.bytes.Bytes.new()
+    if !dht_rpc.request_encode(mut wire, request) { fail .InvalidEndpoint }
+    let _ = std.sys.Net.send_to(listener.socket, addr, wire)?
+}
