@@ -6,6 +6,7 @@ pub linear struct Node {
     priv socket: dht_rpc.Socket
     priv table: dht_rpc.Routing
     priv cache: PeerCache
+    priv seed: SeedState
     priv current: [u8; 32]
     priv previous: [u8; 32]
     priv rotated: u64
@@ -34,7 +35,7 @@ pub fn Node.bind(local: dht_rpc.Peer) -> Node
     let _ = std.slice.copy_bytes(mut previous, bytes[32..64])
     Node {
         socket: move socket, table: dht_rpc.Routing.new(id), cache: PeerCache.new(),
-        current, previous, port, tid: std.bytes.load_u16_le(bytes, 64), rotated: now_ms(), deadline_ns: 0
+        seed: seed_state(), current, previous, port, tid: std.bytes.load_u16_le(bytes, 64), rotated: now_ms(), deadline_ns: 0
     }
 }
 
@@ -82,12 +83,7 @@ priv fn node_reply(mut node: Node, from: dht_rpc.Peer, req: dht_rpc.Request) -> 
     .Some(move reply)
 }
 
-/// Serve incoming requests while waiting on our own calls. Process a bounded
-/// batch per tick and report only responses and timeouts for pending calls.
-pub fn Node.poll(mut node: Node) -> Option<dht_rpc.Event>
-    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
-{
-    let now = now_ms()
+priv fn rotate_node(mut node: Node, now: u64) fails { std.sys.IoError } {
     // Match the ten 750 ms drain ticks of dht-rpc 6.26.2.
     if now - node.rotated >= 7500 {
         // After two missed rotations neither previously issued token is valid.
@@ -99,6 +95,15 @@ pub fn Node.poll(mut node: Node) -> Option<dht_rpc.Event>
         }
         node.rotated = now
     }
+}
+
+/// Serve incoming requests while waiting on our own calls. Process a bounded
+/// batch per tick and report only responses and timeouts for pending calls.
+pub fn Node.poll(mut node: Node) -> Option<dht_rpc.Event>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    let now = now_ms()
+    rotate_node(mut node, now)?
     for _ in 0..32 {
         let .Some(event) = node.socket.poll(now)? else { return .None }
         match move event {

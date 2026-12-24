@@ -1,0 +1,236 @@
+namespace hyperdht
+
+priv fn seed_peer(port: u16) -> dht_rpc.Peer {
+    dht_rpc.Peer { host: "127.0.0.1", port }
+}
+
+// HyperDHT 6.29.0 Persistent.signAnnounce/signUnannounce over a public
+// test key (41 repeated 32 times), server 127.0.0.1:5555 and per-socket
+// tokens issued for client ports 1000 and 1001 with secret [1; 32].
+priv fn seed_test_key() -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    let _ = try std.enc.hex_decode("fa4834147f6e690c3693eff61336046403cd8ae2a14f31b3c407358569239565", mut key)
+    key
+}
+
+priv fn seed_test_target() -> [u8; 32] {
+    find_peer_target(seed_test_key()).unwrap_or([0; 32])
+}
+
+priv fn seed_test_request(command: u64) -> dht_rpc.Request {
+    let req = dht_rpc.Request.new(7, seed_peer(5555), false, command)
+    req.target = .Some(std.slice.to_vec(seed_test_target()))
+    move req
+}
+
+priv fn test_service(
+    mut seed: SeedState, port: u16, req: dht_rpc.Request, now: u64, permit: bool
+) -> Option<SeedAction> {
+    let .Some(local) = dht_rpc.peer_id(seed_peer(5555)) else { return .None }
+    let allowed = seed_test_key()
+    seed_dispatch(mut seed, seed_peer(port), req, local, [1; 32], [2; 32], now, { k => permit && k == allowed })
+}
+
+priv fn seed_write(
+    mut seed: SeedState, port: u16, now: u64, remove: bool
+) -> Option<dht_rpc.Request> {
+    let .Some(.Answer(reply)) = test_service(mut seed, port, seed_test_request(FIND_PEER), now, true)
+        else { return .None }
+    let encoded = if remove {
+        "05fa4834147f6e690c3693eff61336046403cd8ae2a14f31b3c40735856923956500af8333aa563181414190c3ed600b1523dbe9eb89e85eb1a848eee224b7c9f44ad91bc719032d5c553cf9543f2972b8554d5f0a846cab4c7b170608d3cdbe2e01"
+    } else if port == 1000 {
+        "05fa4834147f6e690c3693eff61336046403cd8ae2a14f31b3c407358569239565007814a606a723c299797a0d2ef11fc54521094161f995884dd87740f9e363637a757ce0f343511235c3cc9e279d695768ae64bae82c1043e0edc5796ddecbac06"
+    } else {
+        "05fa4834147f6e690c3693eff61336046403cd8ae2a14f31b3c4073585692395650089990ae5ce927b9242b57bf0a5226725cdb3822c085419239e0512e3612c9a4fa4111f6c3f78f24bce68798f1738164296a7d0e4301c12250c10914c576dc00d"
+    }
+    let req = seed_test_request(if remove { UNANNOUNCE } else { ANNOUNCE })
+    req.value = try std.enc.hex_decode_vec(encoded)
+    req.token = move reply.token
+    .Some(move req)
+}
+
+priv fn seed_register(mut seed: SeedState, port: u16, now: u64) -> bool {
+    let .Some(req) = seed_write(mut seed, port, now, false) else { return false }
+    let .Some(.Answer(reply)) = test_service(mut seed, port, req, now, true) else { return false }
+    reply.error == 0
+}
+
+priv fn seed_handshake() -> dht_rpc.Request {
+    let req = seed_test_request(0)
+    let bytes = direct_handshake_encode(false, [4, 5, 6])
+    req.value = .Some(bytes.into_vec())
+    move req
+}
+
+priv fn seed_return(port: u16) -> dht_rpc.Request {
+    let req = seed_test_request(0)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([1, 1, 3, 10, 11, 12])
+    assert dht_rpc.peer_encode(mut out, seed_peer(port))
+    req.value = .Some(out.into_vec())
+    move req
+}
+
+test "private seed: signed registration, source-bound token, revocation and expiry" {
+    let seed = seed_state()
+    let .Some(write) = seed_write(mut seed, 1000, 0, false) else { assert false; return }
+    assert test_service(mut seed, 1000, write, 0, false).is_none()
+    let .Some(.Answer(error)) = test_service(mut seed, 1001, write, 0, true) else { assert false; return }
+    assert error.error == dht_rpc.INVALID_TOKEN && seed.cache.len() == 0
+    let bad = write.clone()
+    let .Some(bytes) = bad.value.take() else { assert false; return }
+    bytes[50] ^= 1
+    bad.value = .Some(move bytes)
+    assert test_service(mut seed, 1000, bad, 0, true).is_none()
+    bad.target = .Some(std.slice.to_vec([9u8; 32]))
+    assert test_service(mut seed, 1000, bad, 0, true).is_none()
+    assert seed.cache.len() == 0
+    assert test_service(mut seed, 1000, write, 0, true).is_some()
+    let read = seed_test_request(FIND_PEER)
+    let .Some(.Answer(hidden)) = test_service(mut seed, 2000, read, 1, false) else { assert false; return }
+    assert hidden.value.is_none()
+    assert test_service(mut seed, 2000, seed_handshake(), 1, false).is_none()
+    let .Some(.Answer(found)) = test_service(mut seed, 2000, read, SEED_TTL_MS - 1, true) else { assert false; return }
+    assert found.value.is_some()
+    let .Some(.Answer(gone)) = test_service(mut seed, 2000, read, SEED_TTL_MS, true) else { assert false; return }
+    assert gone.value.is_none() && seed.cache.len() == 0
+    assert test_service(mut seed, 2000, seed_handshake(), SEED_TTL_MS, true).is_none()
+}
+
+test "private seed: forwarding uses the observed client and matches exactly one registered return path" {
+    let seed = seed_state()
+    assert seed_register(mut seed, 1000, 0)
+    let req = seed_handshake()
+    let .Some(.Forward(fwd)) = test_service(mut seed, 2000, req, 1, true) else { assert false; return }
+    assert fwd.to.port == 1000 && fwd.tid == req.tid && fwd.target == req.target && fwd.id.is_some()
+    let .Some(body) = fwd.value else { assert false; return }
+    let .Some(offer) = forwarded_request(body) else { assert false; return }
+    assert offer.peer.port == 2000 && offer.noise.view_of() == [4u8, 5, 6][..]
+    let response = seed_return(2000)
+    let other = dht_rpc.Peer { host: "127.0.0.2", port: 1000 }
+    let local = dht_rpc.peer_id(seed_peer(5555)).get()?
+    assert seed_dispatch(mut seed, other, response, local, [1; 32], [2; 32], 3, { _ => true }).is_none()
+    let unrelated = response.clone()
+    unrelated.target = .Some(std.slice.to_vec([9u8; 32]))
+    assert test_service(mut seed, 1000, unrelated, 3, true).is_none()
+    assert test_service(mut seed, 1000, response, 3, false).is_none()
+    assert test_service(mut seed, 1000, seed_return(2001), 3, true).is_none()
+    response.tid = 8
+    assert test_service(mut seed, 1000, response, 3, true).is_none()
+    response.tid = 7
+    response.command = PEER_HOLEPUNCH
+    response.value = punch_body(1, 0, [1, 2], seed_peer(2000))
+    assert test_service(mut seed, 1000, response, 3, true).is_none()
+    let valid = seed_return(2000)
+    let .Some(.Answer(reply)) = test_service(mut seed, 1000, valid, 4, true) else { assert false; return }
+    assert reply.to.port == 2000 && reply.tid == req.tid
+    let .Some(bytes) = reply.value else { assert false; return }
+    let .Some(result) = route_envelope(true, bytes) else { assert false; return }
+    let .Some(server) = result.server else { assert false; return }
+    assert server.port == 1000 && result.noise.view_of() == [10u8, 11, 12][..]
+    assert test_service(mut seed, 1000, valid, 5, true).is_none()
+}
+
+test "private seed: encrypted punch cannot select an unrelated socket or a second relay" {
+    let seed = seed_state()
+    assert seed_register(mut seed, 1000, 0)
+    let req = seed_test_request(PEER_HOLEPUNCH)
+    req.value = punch_body(0, 42, [6, 7], seed_peer(3000))
+    assert test_service(mut seed, 2000, req, 2, true).is_none()
+    req.value = punch_body(0, 42, [6, 7], seed_peer(1000))
+    let .Some(.Forward(fwd)) = test_service(mut seed, 2000, req, 3, true) else { assert false; return }
+    let .Some(body) = fwd.value else { assert false; return }
+    assert punch_envelope(body, 2, 42, seed_peer(2000)) == .Some([6, 7])
+    req.value = punch_body(1, 0, [8, 9], seed_peer(2000))
+    let .Some(.Answer(reply)) = test_service(mut seed, 1000, req, 4, true) else { assert false; return }
+    let .Some(value) = reply.value else { assert false; return }
+    assert punch_envelope(value, 4, 0, seed_peer(1000)) == .Some([8, 9])
+    let malformed = seed_handshake()
+    malformed.value = .Some([2, 0, 1, 9, 127, 0, 0, 1, 9, 0])
+    assert test_service(mut seed, 2000, malformed, 5, true).is_none()
+    malformed.value = .Some([0, 0, 1, 9, 1])
+    assert test_service(mut seed, 2000, malformed, 5, true).is_none()
+}
+
+test "private seed: withdrawal, port replacement and timeout invalidate pending transactions" {
+    let seed = seed_state()
+    assert seed_register(mut seed, 1000, 0)
+    assert test_service(mut seed, 2000, seed_handshake(), 1, true).is_some()
+    assert seed_register(mut seed, 1001, 2)
+    assert test_service(mut seed, 1000, seed_return(2000), 3, true).is_none()
+    assert test_service(mut seed, 1001, seed_return(2000), 3, true).is_none()
+    assert test_service(mut seed, 2000, seed_handshake(), 4, true).is_some()
+    assert test_service(mut seed, 2000, seed_handshake(), 5, true).is_some()
+    assert seed.calls.len() == 1
+    assert test_service(mut seed, 1001, seed_return(2000), 4 + SEED_PENDING_MS, true).is_none()
+    let .Some(remove) = seed_write(mut seed, 1001, 5000, true) else { assert false; return }
+    assert test_service(mut seed, 1001, remove, 5000, true).is_some()
+    assert seed.cache.len() == 0
+    assert test_service(mut seed, 2000, seed_handshake(), 5001, true).is_none()
+}
+
+test "private seed: bound transaction state, packet sizes, global and per-source rates" {
+    let seed = seed_state()
+    assert seed_register(mut seed, 1000, 0)
+    let huge = seed_handshake()
+    huge.value = .Some(std.slice.to_vec([0u8; 4000]))
+    assert test_service(mut seed, 2000, huge, 0, true).is_none()
+    seed.calls = Vec.from_fn(SEED_CAPACITY, { i => RelayCall {
+        client: seed_peer(2000), server: seed_peer(1000), tid: (i + 20).to_u16(), command: 0,
+        target: [0; 32], started: 0
+    } })
+    assert test_service(mut seed, 2000, seed_handshake(), 0, true).is_none()
+    assert test_service(mut seed, 2000, seed_handshake(), SEED_PENDING_MS, true).is_some()
+    for i in 1..=4 {
+        let peer = dht_rpc.Peer { host: "127.0.0.$i", port: 1 }
+        for _ in 0..128 { assert seed_admit(mut seed, peer, 5000) }
+        assert !seed_admit(mut seed, peer, 5000)
+    }
+    let other = dht_rpc.Peer { host: "127.0.0.5", port: 2 }
+    assert !seed_admit(mut seed, other, 5999)
+    assert seed_admit(mut seed, other, 6000)
+}
+
+test "private seed: stock dedicated punch socket never becomes a forwarding address" {
+    let seed = seed_state()
+    assert seed_register(mut seed, 1000, 0)
+    assert test_service(mut seed, 1066, seed_return(2000), 1, true).is_none()
+    assert test_service(mut seed, 2000, seed_handshake(), 2, true).is_some()
+    let .Some(.Answer(reply)) = test_service(mut seed, 1066, seed_return(2000), 3, true)
+        else { assert false; return }
+    assert reply.to.port == 2000
+    let handshake = reply.value.get()?
+    let response = route_envelope(true, handshake).get()?
+    assert response.server.get()?.port == 1066
+    let req = seed_test_request(PEER_HOLEPUNCH)
+    req.value = punch_body(0, 21, [1, 2], seed_peer(1066))
+    assert test_service(mut seed, 2001, req, 4, true).is_none()
+    let .Some(.Forward(forwarded)) = test_service(mut seed, 2000, req, 4, true)
+        else { assert false; return }
+    assert forwarded.to.port == 1000
+    let returned = seed_test_request(PEER_HOLEPUNCH)
+    returned.value = punch_body(1, 0, [4, 5], seed_peer(2000))
+    assert test_service(mut seed, 1067, returned, 5, true).is_none()
+    assert test_service(mut seed, 1000, returned, 5, true).is_none()
+    let .Some(.Answer(punched)) = test_service(mut seed, 1066, returned, 5, true)
+        else { assert false; return }
+    assert punched.to.port == 2000
+    let body = punched.value.get()?
+    assert punch_envelope(body, 4, 0, seed_peer(1066)) == .Some([4, 5])
+    assert test_service(mut seed, 2000, req, 3 + SEED_PENDING_MS, true).is_none()
+    assert seed.ports.is_empty()
+}
+
+test "private seed: bootstrap RPCs carry the observed peer without disclosing unrelated addresses" {
+    let seed = seed_state()
+    let ping = dht_rpc.Request.new(123, seed_peer(5555), true, dht_rpc.PING)
+    let .Some(.Answer(reply)) = test_service(mut seed, 2000, ping, 0, false) else { assert false; return }
+    assert reply.to.port == 2000 && reply.id.is_some() && reply.tid == ping.tid
+    ping.command = dht_rpc.FIND_NODE
+    assert test_service(mut seed, 2000, ping, 1, true).is_none()
+    ping.target = .Some(std.slice.to_vec([0u8; 32]))
+    let .Some(.Answer(nodes)) = test_service(mut seed, 2000, ping, 2, false) else { assert false; return }
+    assert nodes.closer_nodes.is_empty() && nodes.token.is_none()
+    ping.to.port += 1
+    assert test_service(mut seed, 2000, ping, 3, true).is_none()
+}

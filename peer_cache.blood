@@ -6,6 +6,7 @@ priv struct CachedPeer {
     refresh: Option<Vec<u8>>
     sequence: u64
     direct: bool
+    source: Option<dht_rpc.Peer> = .None
 }
 
 priv struct Topic {
@@ -133,7 +134,7 @@ priv fn refresh_record(mut cache: PeerCache, topic: str, candidate: [u8]) -> boo
                 let renewed = CachedPeer {
                     record: peer.record.clone(),
                     refresh: .Some(std.slice.to_vec(candidate)),
-                    sequence: 0, direct: peer.direct
+                    sequence: 0, direct: peer.direct, source: peer.source.clone()
                 }
                 return store_record(mut cache, topic, move renewed, 0)
             }
@@ -143,7 +144,7 @@ priv fn refresh_record(mut cache: PeerCache, topic: str, candidate: [u8]) -> boo
 }
 
 priv fn apply_write(
-    mut cache: PeerCache, request: dht_rpc.Request, target: [u8], token: [u8], local_id: [u8; 32]
+    mut cache: PeerCache, from: dht_rpc.Peer, request: dht_rpc.Request, target: [u8], token: [u8], local_id: [u8; 32]
 ) -> bool {
     let .Some(bytes) = request.value else { return false }
     let reader = std.bytes.Reader.new(bytes)
@@ -165,7 +166,7 @@ priv fn apply_write(
     let record = std.bytes.Bytes.new()
     if !peer_encode(mut record, stored_peer(move peer)) { return false }
     let entry = CachedPeer {
-        record: record.into_vec(), refresh: move ann.refresh, sequence: 0, direct: address[..] == target
+        record: record.into_vec(), refresh: move ann.refresh, sequence: 0, direct: address[..] == target, source: .Some(destination(from))
     }
     store_record(mut cache, topic, move entry, ann.bump)
 }
@@ -198,7 +199,7 @@ pub fn PeerCache.reply(
         reply.value = lookup_record(cache, std.enc.hex_str(target), request.command == FIND_PEER)
     } else {
         let .Some(token) = request.token else { return .None }
-        if !apply_write(mut cache, request, target, token, local_id) { return .None }
+        if !apply_write(mut cache, from, request, target, token, local_id) { return .None }
     }
     .Some(move reply)
 }

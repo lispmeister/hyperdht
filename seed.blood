@@ -1,0 +1,292 @@
+namespace hyperdht
+
+// Single-hop private rendezvous, compatible with HyperDHT 6.29.0
+// lib/{router,messages,announcer}.js. The relay never opens Noise payloads.
+priv const SEED_CAPACITY: u64 = 256
+priv const SEED_TTL_MS: u64 = 1200000
+priv const SEED_PENDING_MS: u64 = 4000
+
+priv struct RelayCall {
+    client: dht_rpc.Peer
+    server: dht_rpc.Peer
+    tid: u16
+    command: u64
+    target: [u8; 32]
+    started: u64
+}
+
+// HyperDHT 6.29.0 can return the IK reply from a dedicated socket.
+// This is an observed return port, never a forwarding destination.
+priv struct PunchPort {
+    client: dht_rpc.Peer
+    target: [u8; 32]
+    port: u16
+    started: u64
+}
+
+priv struct SeedState {
+    cache: PeerCache
+    calls: Vec<RelayCall>
+    ports: Vec<PunchPort>
+    window: u64
+    received: u64
+    sources: Map<str, u64>
+}
+
+priv fn seed_state() -> SeedState {
+    SeedState {
+        cache: PeerCache.with_limits(SEED_CAPACITY, SEED_TTL_MS),
+        calls: [], ports: [], window: 0, received: 0, sources: Map.new<str, u64>()
+    }
+}
+
+priv fn seed_admit(mut seed: SeedState, from: dht_rpc.Peer, now: u64) -> bool {
+    if now - seed.window >= 1000 {
+        seed.window = now
+        seed.received = 0
+        seed.sources = Map.new<str, u64>()
+    }
+    if seed.received >= 512 { return false }
+    let count = seed.sources.lookup(from.host).unwrap_or(0)
+    if count >= 128 { return false }
+    seed.received += 1
+    seed.sources.insert(from.host.clone(), count + 1)
+    true
+}
+
+priv fn forget_calls(mut seed: SeedState, target: [u8; 32]) {
+    let n = seed.calls.len()
+    while n > 0 {
+        n -= 1
+        if seed.calls[n].target == target { let _ = seed.calls.try_remove(n) }
+    }
+    n = seed.ports.len()
+    while n > 0 {
+        n -= 1
+        if seed.ports[n].target == target { let _ = seed.ports.try_remove(n) }
+    }
+}
+
+// One authorized signed self-announcement per target. Signed records are
+// still checked by PeerCache, including receiver ID, token and signature.
+priv fn seed_endpoint(cache: PeerCache, target: [u8; 32], authorize: [u8; 32] -> bool) -> Option<dht_rpc.Peer> {
+    let .Some(bucket) = cache.topics.get_view(std.enc.hex_str(target)) else { return .None }
+    for peer in bucket.peers.values_view() {
+        if !peer.direct { continue }
+        let public: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut public, peer.record[..32])
+        if !authorize(public) { return .None }
+        let .Some(source) = peer.source else { return .None }
+        return .Some(destination(source))
+    }
+    .None
+}
+
+priv fn permitted_write(req: dht_rpc.Request, target: [u8; 32], authorize: [u8; 32] -> bool) -> bool {
+    let .Some(body) = req.value else { return false }
+    let reader = std.bytes.Reader.new(body)
+    let .Some(ann) = announce_decode(mut reader) else { return false }
+    if !reader.is_empty() || ann.signature.is_none() { return false }
+    let .Some(peer) = ann.peer else { return false }
+    if find_peer_target(peer.public_key) != .Some(target) { return false }
+    let public: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut public, peer.public_key)
+    authorize(public)
+}
+
+priv fn seed_record(
+    mut seed: SeedState, from: dht_rpc.Peer, req: dht_rpc.Request, target: [u8; 32],
+    local: [u8; 32], current: [u8; 32], previous: [u8; 32], now: u64, authorize: [u8; 32] -> bool
+) -> Option<dht_rpc.Response> {
+    let write = req.command == ANNOUNCE || req.command == UNANNOUNCE
+    if write && !permitted_write(req, target, authorize) { return .None }
+    if !write && req.value.is_some() { return .None }
+    // Tokens are opaque to clients. Scope the seed's secrets to the
+    // observed UDP port as well as the address checked in PeerCache.
+    let .Some(a) = dht_rpc.token("${from.port}", current) else { return .None }
+    defer std.mem.volatile_zero(mut a)
+    let .Some(b) = dht_rpc.token("${from.port}", previous) else { return .None }
+    defer std.mem.volatile_zero(mut b)
+    let .Some(reply) = seed.cache.reply(from, req, local, a, b, now) else { return .None }
+    if write && reply.error == 0 {
+        forget_calls(mut seed, target)
+    } else if reply.value.is_some() && seed_endpoint(seed.cache, target, authorize).is_none() {
+        reply.value = .None
+    }
+    .Some(move reply)
+}
+
+priv struct RelayEnvelope {
+    returning: bool
+    id: u64
+    data: Vec<u8>
+    peer: Option<dht_rpc.Peer>
+}
+
+priv fn seed_envelope(req: dht_rpc.Request) -> Option<RelayEnvelope> {
+    if req.token.is_some() { return .None }
+    let .Some(body) = req.value else { return .None }
+    let reader = std.bytes.Reader.new(body)
+    let .Some(flags) = read_uint(mut reader) else { return .None }
+    let .Some(mode) = read_uint(mut reader) else { return .None }
+    // Never honor a second relay or a client-selected handshake route.
+    if flags > 1 || mode > 1 || (mode == 1 && flags == 0) { return .None }
+    let id: u64 = 0
+    if req.command == PEER_HOLEPUNCH {
+        let .Some(n) = read_uint(mut reader) else { return .None }
+        if mode == 1 && n != 0 { return .None }
+        id = n
+    } else if flags != mode { return .None }
+    let .Some(payload) = compact_encoding.arraybuffer_decode(mut reader) else { return .None }
+    if payload.is_empty() || (req.command == PEER_HOLEPUNCH && payload.len() > 1024) { return .None }
+    let data = std.slice.to_vec(payload)
+    let peer: Option<dht_rpc.Peer> = .None
+    if flags != 0 {
+        let .Some(endpoint) = dht_rpc.peer_decode(mut reader) else { return .None }
+        peer = .Some(move endpoint)
+    }
+    if !reader.is_empty() { return .None }
+    .Some(RelayEnvelope { returning: mode == 1, id, data: move data, peer: move peer })
+}
+
+priv fn routed_body(command: u64, message: RelayEnvelope, from: dht_rpc.Peer) -> Option<Vec<u8>> {
+    let mode: u64 = if message.returning { 4 } else { 2 }
+    if command == PEER_HOLEPUNCH { return punch_body(mode, message.id, message.data, from) }
+    let out = std.bytes.Bytes.new()
+    compact_encoding.uint_encode(mut out, 1)
+    compact_encoding.uint_encode(mut out, mode)
+    compact_encoding.arraybuffer_encode(mut out, message.data)
+    if !dht_rpc.peer_encode(mut out, from) { return .None }
+    .Some(out.into_vec())
+}
+
+priv enum SeedAction {
+    Forward(dht_rpc.Request),
+    Answer(dht_rpc.Response)
+}
+
+priv fn port_index(mut seed: SeedState, client: dht_rpc.Peer, target: [u8; 32], now: u64) -> Option<u64> {
+    let n = seed.ports.len()
+    while n > 0 {
+        n -= 1
+        if now - seed.ports[n].started >= SEED_PENDING_MS { let _ = seed.ports.try_remove(n) }
+    }
+    for i in 0..seed.ports.len() {
+        let item = seed.ports[i]
+        if item.target == target && same_peer(item.client, client) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn seed_relay(
+    mut seed: SeedState, from: dht_rpc.Peer, req: dht_rpc.Request, target: [u8; 32],
+    local: [u8; 32], now: u64, authorize: [u8; 32] -> bool
+) -> Option<SeedAction> {
+    let .Some(server) = seed_endpoint(seed.cache, target, authorize) else { return .None }
+    let .Some(message) = seed_envelope(req) else { return .None }
+    let client = if message.returning {
+        if server.host != from.host { return .None }
+        let .Some(peer) = message.peer else { return .None }
+        destination(peer)
+    } else {
+        if same_peer(server, from) { return .None }
+        destination(from)
+    }
+    let index = port_index(mut seed, client, target, now)
+    let observed = if index is .Some(i) { seed.ports[i].port } else { server.port }
+    if req.command == PEER_HOLEPUNCH {
+        if message.returning {
+            if from.port != observed { return .None }
+        } else if message.peer is .Some(hint) {
+            if hint.host != server.host || (hint.port != server.port && hint.port != observed) { return .None }
+        }
+    }
+    let matched: Option<u64> = .None
+    let n = seed.calls.len()
+    while n > 0 {
+        n -= 1
+        if now - seed.calls[n].started >= SEED_PENDING_MS { let _ = seed.calls.try_remove(n) }
+    }
+    for i in 0..seed.calls.len() {
+        let call = seed.calls[i]
+        if call.tid == req.tid && call.command == req.command && call.target == target &&
+            same_peer(client, call.client) && same_peer(server, call.server) {
+            matched = .Some(i)
+        }
+    }
+    let .Some(body) = routed_body(req.command, message, from) else { return .None }
+    if message.returning {
+        let .Some(slot) = matched else { return .None }
+        let .Some(call) = seed.calls.try_remove(slot) else { return .None }
+        if req.command == 0 {
+            if index is .Some(i) { let _ = seed.ports.try_remove(i) }
+            if from.port != server.port {
+                if seed.ports.len() >= SEED_CAPACITY { return .None }
+                seed.ports.push(PunchPort { client: move client, target, port: from.port, started: now })
+            }
+        }
+        let reply = dht_rpc.Response.new(req.tid, move call.client)
+        reply.id = .Some(std.slice.to_vec(local))
+        reply.value = .Some(move body)
+        return .Some(.Answer(move reply))
+    }
+    if matched.is_none() {
+        if seed.calls.len() >= SEED_CAPACITY { return .None }
+        seed.calls.push(RelayCall {
+            client: move client, server: destination(server), tid: req.tid,
+            command: req.command, target, started: now
+        })
+    }
+    let forwarded = dht_rpc.Request.new(req.tid, move server, false, req.command)
+    forwarded.id = .Some(std.slice.to_vec(local))
+    forwarded.target = .Some(std.slice.to_vec(target))
+    forwarded.value = .Some(move body)
+    .Some(.Forward(move forwarded))
+}
+
+priv fn seed_dispatch(
+    mut seed: SeedState, from: dht_rpc.Peer, req: dht_rpc.Request, local: [u8; 32],
+    current: [u8; 32], previous: [u8; 32], now: u64, authorize: [u8; 32] -> bool
+) -> Option<SeedAction> {
+    if !seed_admit(mut seed, from, now) || dht_rpc.request_size(req) > 4000 ||
+        dht_rpc.peer_id(req.to) != .Some(local) { return .None }
+    if req.internal {
+        if req.command != dht_rpc.PING && req.command != dht_rpc.FIND_NODE { return .None }
+        if req.command == dht_rpc.FIND_NODE && req.target.is_none() { return .None }
+        let reply = dht_rpc.Response.new(req.tid, destination(from))
+        reply.id = .Some(std.slice.to_vec(local))
+        return .Some(.Answer(move reply))
+    }
+    let .Some(bytes) = req.target else { return .None }
+    if bytes.len() != 32 { return .None }
+    let target: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut target, bytes)
+    seed.cache.expire(now)
+    if req.command < FIND_PEER { return seed_relay(mut seed, from, req, target, local, now, authorize) }
+    let .Some(reply) = seed_record(mut seed, from, req, target, local, current, previous, now, authorize)
+        else { return .None }
+    .Some(.Answer(move reply))
+}
+
+/// Serve one private rendezvous datagram. Bind a dedicated node at its
+/// reachable IPv4 address. Recheck the public key for every registration,
+/// lookup and relay. True means an RPC was consumed, including a denial.
+pub fn Node.service(mut node: Node, authorize: [u8; 32] -> bool) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    let now = now_ms()
+    rotate_node(mut node, now)?
+    let .Some(event) = node.socket.poll(now)? else { return false }
+    let .Request(from, req) = move event else { return true }
+    let .Some(action) = seed_dispatch(mut node.seed, from, req, node.table.id,
+        node.current, node.previous, now, authorize) else { return true }
+    match move action {
+        .Answer(reply) => { let _ = node.socket.send_response(reply)? },
+        .Forward(forwarded) => {
+            // FROM_SERVER is another request. Leave retries to the client,
+            // and keep only our bounded relay transaction, not a local call.
+            if node.socket.send_request(forwarded, now)? { let _ = node.socket.cancel(forwarded.tid) }
+        }
+    }
+    true
+}
