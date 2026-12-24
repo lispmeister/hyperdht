@@ -1,0 +1,222 @@
+namespace hyperdht
+
+// HyperDHT 6.29.0, lib/{router,messages,connect,server}.js. Only direct
+// FROM_CLIENT (0) and REPLY (4) messages without relay addresses.
+pub fn direct_handshake_encode(reply: bool, noise: [u8]) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    compact_encoding.uint_encode(mut bytes, 0)
+    compact_encoding.uint_encode(mut bytes, if reply { 4 } else { 0 })
+    compact_encoding.buffer_encode(mut bytes, .Some(noise))
+    move bytes
+}
+
+pub fn direct_handshake_decode(reply: bool, bytes: [u8]) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(flags) = compact_encoding.uint_decode(mut r) else { return .None }
+    let .Some(mode) = compact_encoding.uint_decode(mut r) else { return .None }
+    let expected: u64 = if reply { 4 } else { 0 }
+    if flags != 0 || mode != expected { return .None }
+    let .Some(body) = compact_encoding.arraybuffer_decode(mut r) else { return .None }
+    let noise = std.slice.to_vec(body)
+    if noise.is_empty() || !r.is_empty() { return .None }
+    .Some(move noise)
+}
+
+@derive(Copy)
+pub enum DirectError { InvalidEndpoint, Rejected, TimedOut, Disconnected, BadRecord }
+
+@derive(Copy)
+pub enum DirectProgress { Idle, Progress, Closed }
+
+pub linear struct DirectClient {
+    pub local_id: u32
+    pub remote_id: u32
+    pub remote_key: [u8; 32]
+    priv transport: libudx.Transport
+    priv raw: libudx.Stream
+    priv secure: hyperswarm_secret_stream.Stream
+    priv read_done: bool
+}
+
+priv fn direct_request(
+    peer: dht_rpc.Peer, remote: [u8; 32], tid: u16, noise: [u8]
+) -> std.bytes.Bytes fails { DirectError, std.crypto.Blake2bError } {
+    let to = dht_rpc.Peer { host: peer.host.clone(), port: peer.port }
+    let request = dht_rpc.Request.new(tid, move to, false, 0)
+    request.target = .Some(std.slice.to_vec(hypercore_crypto.hash(remote)?))
+    let body = direct_handshake_encode(false, noise)
+    request.value = .Some(std.bytes.Bytes.into_vec(move body))
+    let wire = std.bytes.Bytes.new()
+    if !dht_rpc.request_encode(mut wire, request) { fail .InvalidEndpoint }
+    move wire
+}
+
+priv fn direct_response(
+    peer: dht_rpc.Peer, tid: u16, data: [u8]
+) -> Option<Vec<u8>> fails { DirectError } {
+    let reader = std.bytes.Reader.new(data)
+    let .Some(reply) = dht_rpc.response_decode(mut reader, peer) else { return .None }
+    if reply.tid != tid { return .None }
+    if reply.error != 0 { fail .Rejected }
+    let .Some(value) = reply.value else { fail .Rejected }
+    let .Some(message) = direct_handshake_decode(true, value) else { fail .Rejected }
+    .Some(move message)
+}
+
+priv fn direct_wait(
+    socket: std.os.Fd, endpoint: std.sys.SocketAddr, peer: dht_rpc.Peer, request: [u8],
+    tid: u16, local_id: u32, mut early: Vec<std.bytes.Bytes>, deadline_ns: u64
+) -> Vec<u8> needs { std.sys.Clock, std.sys.Net } fails { DirectError, std.sys.IoError } {
+    let input = std.bytes.Bytes.with_capacity(65535)
+    let attempts: u64 = 0
+    let sent: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { fail .TimedOut }
+        // Retransmit the exact same flight. The server caches handshakes by noise.
+        if attempts < 3 && (attempts == 0 || now - sent >= 250000000) {
+            let _ = std.sys.Net.send_to(socket, endpoint, request)?
+            attempts += 1
+            sent = now
+        }
+        input.clear()
+        let received = try std.sys.Net.recv_from(socket, mut input, 65535)
+        let info = match move received {
+            .Ok(info) => info,
+            .Err(err) => {
+                if !err.is_interrupted() && err.kind != .WouldBlock { fail move err }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if info.addr != endpoint || input.is_empty() { continue }
+        // The server can send its stream header before its handshake reply.
+        if input.byte(0) == 0xff {
+            if early.len() < 4 && input.len() >= 20 && input.len() <= 2048 &&
+                std.bytes.load_u32_le(input, 4) == local_id {
+                let copy = std.bytes.Bytes.new()
+                copy.push_bytes(input)
+                early.push(move copy)
+            }
+            continue
+        }
+        if input.len() > 4096 { continue }
+        if direct_response(peer, tid, input)? is .Some(message) { return move message }
+    }
+}
+
+priv fn direct_bind(
+    endpoint: std.sys.SocketAddr, peer: dht_rpc.Peer, request: [u8],
+    tid: u16, local_id: u32, mut early: Vec<std.bytes.Bytes>, mut response: Vec<u8>, deadline_ns: u64
+) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { DirectError, std.sys.IoError } {
+    let local = if peer.host == "127.0.0.1" {
+        std.sys.SocketAddr.localhost(0)
+    } else {
+        std.sys.SocketAddr.unspecified(0)
+    }
+    let socket = std.sys.bind_udp(local)?
+    errdefer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    response = direct_wait(socket, endpoint, peer, request, tid, local_id, mut early, deadline_ns)?
+    move socket
+}
+
+priv fn direct_features(payload: NoisePayload) -> Option<UdxInfo> {
+    if payload.version != 1 || payload.error != 0 { return .None }
+    let .Some(udx) = payload.udx else { return .None }
+    let .Some(secret) = payload.secret_stream else { return .None }
+    if udx.version != 1 || secret.version != 1 || udx.id > 0xffffffff || udx.seq > 0xffffffff { return .None }
+    .Some(udx)
+}
+
+/// Direct IPv4 PEER_HANDSHAKE to a known endpoint. Pin the responder to its
+/// expected Ed25519 public key. Deadline is absolute std.sys.Clock.now() ns.
+pub fn direct_connect(
+    seed: [u8; 32], remote: [u8; 32], peer: dht_rpc.Peer, deadline_ns: u64
+) -> DirectClient needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    if peer.port == 0 { fail .InvalidEndpoint }
+    let .Ok(ip) = try std.sys.Ipv4Addr.parse(peer.host) else { fail .InvalidEndpoint }
+    let endpoint = std.sys.SocketAddr.v4(ip, peer.port)
+    if std.sys.Clock.now() >= deadline_ns { fail .TimedOut }
+    let random = hypercore_crypto.random_bytes(6)?
+    let local_id = std.bytes.load_u32_le(random, 0)
+    let tid = std.bytes.load_u16_le(random, 4)
+    let session = Noise.start(seed, .Some(remote))?
+    defer Noise.wipe(move session)
+    let payload = NoisePayload.new(0, 0)
+    payload.udx = .Some(UdxInfo { version: 1, id: local_id.to_u64(), seq: 0, reusable_socket: false })
+    payload.secret_stream = .Some(SecretStreamInfo { version: 1 })
+    let .Some(flight) = session.send(payload) else { fail .Rejected }
+    let request = direct_request(peer, remote, tid, flight)?
+    let early: Vec<std.bytes.Bytes> = []
+    let response: Vec<u8> = []
+    let socket = direct_bind(endpoint, peer, request, tid, local_id, mut early, mut response, deadline_ns)?
+    let transport = libudx.transport_adopt(move socket, endpoint)?
+    errdefer libudx.transport_close(move transport)
+    let .Some(reply) = session.recv(response) else { fail .Rejected }
+    let .Some(key) = session.peer() else { fail .Rejected }
+    if !std.crypto.ct_eq_fixed(remote, key) { fail .Rejected }
+    let .Some(udx) = direct_features(reply) else { fail .Rejected }
+    let tx: [u8; 32] = [0; 32]
+    let rx: [u8; 32] = [0; 32]
+    let secret: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut tx)
+    defer std.mem.volatile_zero(mut rx)
+    defer std.mem.volatile_zero(mut secret)
+    let .Some((hash, _)) = session.finish(mut tx, mut rx, mut secret)? else { fail .Rejected }
+    let opening = std.bytes.Bytes.new()
+    let secure = hyperswarm_secret_stream.open(true, tx, rx, hash, mut opening)?
+    errdefer hyperswarm_secret_stream.wipe(move secure)
+    let remote_id = udx.id.to_u32()
+    let raw = libudx.stream_new(local_id, remote_id, 0, udx.seq.to_u32())
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { fail .TimedOut }
+    for packet in early { let _ = libudx.stream_receive(mut raw, packet, now / 1000000) }
+    if !libudx.stream_write(mut raw, opening) { fail .Disconnected }
+    DirectClient {
+        local_id, remote_id, remote_key: key,
+        transport: move transport, raw: move raw, secure: move secure, read_done: false
+    }
+}
+
+/// One authenticated message. Retry later on backpressure.
+pub fn direct_write(mut c: DirectClient, message: [u8]) -> bool {
+    if message.len() > hyperswarm_secret_stream.MAX_MESSAGE { return false }
+    if libudx.stream_writable(c.raw) < message.len() + 3 + hypercore_crypto.SECRETSTREAM_OVERHEAD { return false }
+    let bytes = std.bytes.Bytes.new()
+    if !hyperswarm_secret_stream.write(mut c.secure, message, mut bytes) { return false }
+    libudx.stream_write(mut c.raw, bytes)
+}
+
+pub fn direct_end(mut c: DirectClient) -> bool {
+    hyperswarm_secret_stream.shutdown(mut c.secure) && libudx.stream_end(mut c.raw)
+}
+
+/// Single bounded nonblocking turn. Pump until Closed even after direct_end.
+/// On any failure consume the client with direct_close.
+pub fn direct_pump(
+    mut c: DirectClient, mut messages: Vec<Vec<u8>>, deadline_ns: u64
+) -> DirectProgress needs { std.sys.Net, std.sys.Clock } fails { DirectError, std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { fail .TimedOut }
+    let progress = libudx.transport_pump(mut c.transport, mut c.raw, now / 1000000)?
+    if libudx.stream_failed(c.raw) { fail .Disconnected }
+    if libudx.stream_read(mut c.raw) is .Some(chunk) {
+        if !hyperswarm_secret_stream.feed(mut c.secure, chunk, mut messages) { fail .BadRecord }
+    }
+    if !c.read_done && libudx.stream_eof(c.raw) {
+        if !hyperswarm_secret_stream.finish(mut c.secure) { fail .BadRecord }
+        c.read_done = true
+    }
+    if !progress.more && libudx.stream_closed(c.raw) { return .Closed }
+    if progress.blocked || (progress.sent == 0 && progress.received == 0) { return .Idle }
+    .Progress
+}
+
+pub fn direct_close(move c: DirectClient) needs { std.sys.Net } {
+    let DirectClient { transport, secure, .. } = c
+    hyperswarm_secret_stream.wipe(move secure)
+    libudx.transport_close(move transport)
+}
