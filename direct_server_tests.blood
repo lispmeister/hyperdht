@@ -1,0 +1,16 @@
+namespace hyperdht
+
+test "direct listener: serve the configured target and reject unrelated requests" {
+    let target: [u8; 32] = [8; 32]
+    let to = dht_rpc.Peer { host: "127.0.0.1", port: 2222 }
+    let req = dht_rpc.Request.new(123, move to, false, FIND_PEER)
+    assert !matches_target(req, target)
+    req.target = .Some(std.slice.to_vec(target))
+    assert matches_target(req, target)
+    assert !matches_target(req, [9; 32])
+    req.internal = true
+    assert !matches_target(req, target)
+    req.internal = false
+    req.token = .Some(std.slice.to_vec([1u8; 32]))
+    assert !matches_target(req, target)
+}

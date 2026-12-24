@@ -60,3 +60,27 @@ The route uses one rendezvous hop and assumes both UDP endpoints are
 directly reachable. The client advertises an open firewall. The server
 must advertise the observed address in its Noise offer. This path does
 not attempt NAT traversal or carry application data through the seed.
+
+## Accepting one incoming connection
+
+`direct_listen(local)` binds an IPv4 `dht_rpc.Peer`. Pass zero for an
+ephemeral port and read `listener.port`. Either release the listener with
+`direct_listener_close(move listener)`, or transfer it to
+`direct_accept(move listener, seed, deadline_ns, allow, authorize)`.
+
+The listener serves FIND_PEER for its own target, handles a direct
+PEER_HANDSHAKE, filters each observed datagram source through `allow`,
+and submits the Noise-authenticated 32-byte initiator identity to
+`authorize`. A denied initiator receives an encrypted error and the accept
+call fails with `.Rejected`. The caller owns and wipes the seed. The same
+absolute deadline covers waiting, negotiation and authorization checks.
+
+The accepted `DirectClient` has the same duplex record API as the initiator.
+Read `remote_key` for the authenticated sender identity and call
+`direct_eof(stream)` to check peer shutdown. A successful accept transfers
+the socket to this one stream. On error the listener closes. Rebind the
+same port for another peer after closing the previous stream.
+
+This is a single-connection listener. It does not publish an announcement
+or service overlapping clients. If the handshake reply is lost after the
+socket switches to UDX, the initiating peer may need to reconnect.

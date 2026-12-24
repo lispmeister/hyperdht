@@ -213,6 +213,25 @@ priv fn connect_route(
         if !offered_endpoint(reply, server) { fail .Rejected }
     }
     let .Some(udx) = direct_features(reply) else { fail .Rejected }
+    let (raw, secure) = direct_state(mut session, true, local_id, udx, deadline_ns)?
+    for packet in early {
+        if packet.from == server_addr {
+            let _ = libudx.stream_receive(mut raw, packet.wire, std.sys.Clock.now() / 1000000)
+        }
+    }
+    let remote_id = udx.id.to_u32()
+    DirectClient {
+        local_id, remote_id, remote_key: key, endpoint: server_addr,
+        transport: move transport, raw: move raw, secure: move secure, read_done: false
+    }
+}
+
+priv fn direct_state(
+    mut session: Noise, initiator: bool, local_id: u32, udx: UdxInfo, deadline_ns: u64
+) -> (libudx.Stream, hyperswarm_secret_stream.Stream)
+    needs { std.sys.Random, std.sys.Clock }
+    fails { DirectError, std.os.Errno, std.crypto.Blake2bError }
+{
     let tx: [u8; 32] = [0; 32]
     let rx: [u8; 32] = [0; 32]
     let secret: [u8; 32] = [0; 32]
@@ -221,21 +240,17 @@ priv fn connect_route(
     defer std.mem.volatile_zero(mut secret)
     let .Some((hash, _)) = session.finish(mut tx, mut rx, mut secret)? else { fail .Rejected }
     let opening = std.bytes.Bytes.new()
-    let secure = hyperswarm_secret_stream.open(true, tx, rx, hash, mut opening)?
+    let secure = hyperswarm_secret_stream.open(initiator, tx, rx, hash, mut opening)?
     errdefer hyperswarm_secret_stream.wipe(move secure)
     let remote_id = udx.id.to_u32()
     let raw = libudx.stream_new(local_id, remote_id, 0, udx.seq.to_u32())
     let now = std.sys.Clock.now()
     if now >= deadline_ns { fail .TimedOut }
-    for packet in early {
-        if packet.from == server_addr { let _ = libudx.stream_receive(mut raw, packet.wire, now / 1000000) }
-    }
     if !libudx.stream_write(mut raw, opening) { fail .Disconnected }
-    DirectClient {
-        local_id, remote_id, remote_key: key, endpoint: server_addr,
-        transport: move transport, raw: move raw, secure: move secure, read_done: false
-    }
+    (move raw, move secure)
 }
+
+pub fn direct_eof(c: DirectClient) -> bool { c.read_done }
 
 /// One authenticated message. Retry later on backpressure.
 pub fn direct_write(mut c: DirectClient, message: [u8]) -> bool {
