@@ -1,0 +1,34 @@
+namespace hyperdht
+
+test "announced: forwarded offer requires mode 2, one address and nonempty noise" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(1)
+    wire.push_byte(2)
+    compact_encoding.arraybuffer_encode(mut wire, b"offer")
+    assert compact_encoding.ipv4_address_encode(mut wire, "127.0.0.1", 7000)
+    let offer = forwarded_request(wire).get()?
+    assert offer.noise.view_of() == b"offer"
+    let client = dht_rpc.Peer { host: "127.0.0.1", port: 7000 }
+    assert same_peer(offer.peer, client)
+    for i in 0..wire.len() {
+        assert forwarded_request(wire.view_range(0, i)).is_none()
+    }
+    wire.set(0, 3)
+    assert forwarded_request(wire).is_none()
+    wire.set(0, 1)
+    wire.set(1, 1)
+    assert forwarded_request(wire).is_none()
+    wire.set(1, 2)
+    wire.push_byte(0)
+    assert forwarded_request(wire).is_none()
+}
+
+test "announced: authenticated addresses must match both IPv4 address and port" {
+    let observed = dht_rpc.Peer { host: "127.0.0.1", port: 10001 }
+    let payload = NoisePayload.new(0, 1)
+    payload.addresses4.push(Address { host: "127.0.0.2", port: 10001 })
+    payload.addresses4.push(Address { host: "127.0.0.1", port: 10002 })
+    assert !offered_endpoint(payload, observed)
+    payload.addresses4.push(Address { host: "127.0.0.1", port: 10001 })
+    assert offered_endpoint(payload, observed)
+}

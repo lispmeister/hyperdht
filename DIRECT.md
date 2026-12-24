@@ -90,3 +90,27 @@ socket switches to UDX, the initiating peer may need to reconnect.
 `direct_release` wipes the SecretStream and returns the bound UDP descriptor after a control stream finishes. Use `paired_connect` to open a second, independent encrypted session on a UDX pair. Each side must supply its local stream ID, the relay's assigned stream ID, the relay endpoint and the pinned end-to-end remote key. This mode frames the two IK flights on the reliable byte stream with a little-endian 16-bit length, limited to 4096 bytes. Extra bytes coalesced with the reply are passed to SecretStream, including any early application records. Both roles return the usual `DirectClient`.
 
 This framing is for Blood peers. JavaScript peers use the standard direct or rendezvous handshake described above.
+
+## Receiving through a rendezvous node
+
+Call `announced_listen(seed, local, bootstrap, deadline_ns)` with a concrete
+IPv4 interface address and a trusted persistent seed. Port zero selects
+a free local port. The returned `AnnouncedListener.port` is ready only after
+the seed has acknowledged a signed self-announcement. Both the token reply
+and the announcement acknowledgment must report the bound local address
+and port. The registration request uses an ephemeral sender ID policy.
+The same nonblocking descriptor receives the handshake and carries UDX.
+
+Transfer the listener to `announced_accept(move listener, seed, deadline_ns,
+allow, authorize)` or release it with `announced_listener_close(move listener)`.
+The receiver checks the seed's source endpoint, node ID and forwarded
+destination. The forwarded initiator endpoint must pass `allow` and appear
+in the authenticated Noise offer. The initiator public key must pass
+`authorize`. The responder returns the verified local address in its own
+Noise payload. The resulting `DirectClient` exchanges encrypted records
+directly with the initiator.
+
+This one-shot registration accepts a single routed connection. It has no
+NAT mapping, automatic refresh or withdrawal. A subsequent registration
+for the same key replaces the route at the seed. Otherwise the route
+can persist at the seed until expiry.
