@@ -61,6 +61,7 @@ pub linear struct DirectClient {
     priv secure: hyperswarm_secret_stream.Stream
     priv read_done: bool
     priv buffered: Vec<Vec<u8>>
+    priv relay: Option<RelayControl> = .None
 }
 
 priv fn direct_request(
@@ -287,7 +288,17 @@ pub fn direct_pump(
         while c.buffered.try_remove(0) is .Some(message) { messages.push(move message) }
         return .Progress
     }
-    let progress = libudx.transport_pump(mut c.transport, mut c.raw, now / 1000000)?
+    let progress = if c.relay.is_some() {
+        relay_pump(mut c, now / 1000000)?
+    } else {
+        libudx.transport_pump(mut c.transport, mut c.raw, now / 1000000)?
+    }
+    parse_records(mut c, mut messages, progress)?
+}
+
+priv fn parse_records(
+    mut c: DirectClient, mut messages: Vec<Vec<u8>>, progress: libudx.Progress
+) -> DirectProgress fails { DirectError } {
     if libudx.stream_failed(c.raw) { fail .Disconnected }
     if libudx.stream_read(mut c.raw) is .Some(chunk) {
         if !hyperswarm_secret_stream.feed(mut c.secure, chunk, mut messages) { fail .BadRecord }
@@ -302,7 +313,11 @@ pub fn direct_pump(
 }
 
 pub fn direct_close(move c: DirectClient) needs { std.sys.Net } {
-    let DirectClient { transport, secure, .. } = c
+    let DirectClient { transport, secure, relay, .. } = c
+    if move relay is .Some(control) {
+        reset_control(transport, mut control.raw)
+        wipe_control(move control)
+    }
     hyperswarm_secret_stream.wipe(move secure)
     libudx.transport_close(move transport)
 }

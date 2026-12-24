@@ -1,0 +1,95 @@
+namespace hyperdht
+
+// A JS blind relay binds its forwarding streams to the lifetime of the
+// authenticated Protomux session. Both UDX streams share one UDP mapping.
+priv linear struct RelayControl {
+    raw: libudx.Stream
+    secure: hyperswarm_secret_stream.Stream
+}
+
+priv fn wipe_control(move control: RelayControl) {
+    let RelayControl { secure, .. } = control
+    hyperswarm_secret_stream.wipe(move secure)
+}
+
+priv fn reset_control(transport: libudx.Transport, mut raw: libudx.Stream) needs { std.sys.Net } {
+    libudx.stream_destroy(mut raw)
+    if libudx.stream_poll(mut raw) is .Some(packet) {
+        // Shutdown is best effort. A failed reset must never prevent close.
+        if (try libudx.transport_send(transport, packet)).is_err() { return }
+    }
+}
+
+/// Notify a relay about cancellation before releasing the control socket.
+pub fn relay_cancel(move control: DirectClient) needs { std.sys.Net } {
+    reset_control(control.transport, mut control.raw)
+    direct_close(move control)
+}
+
+/// Switch to a paired UDX stream using the authenticated end-to-end Noise
+/// state. The relay control connection never receives the peer's keys.
+pub fn relay_open(
+    move control: DirectClient, remote_id: u32, mut session: Noise, initiator: bool, local_id: u32, deadline_ns: u64
+) -> DirectClient needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { DirectError, std.os.Errno, std.crypto.Blake2bError }
+{
+    errdefer relay_cancel(move control)
+    if control.relay.is_some() || control.read_done || control.local_id == local_id ||
+        control.remote_id == remote_id || session.initiator != initiator { fail .Rejected }
+    let .Some(remote_key) = session.peer() else { fail .Rejected }
+    let peer = UdxInfo { version: 1, reusable_socket: false, id: remote_id.to_u64(), seq: 0 }
+    let (raw, secure) = direct_state(mut session, initiator, local_id, peer, deadline_ns)?
+    let DirectClient { transport, raw: old, secure: previous, endpoint, relay, .. } = control
+    if move relay is .Some(extra) { wipe_control(move extra) }
+    DirectClient {
+        local_id, remote_id, remote_key, endpoint, transport: move transport,
+        raw: move raw, secure: move secure, read_done: false, buffered: [],
+        relay: .Some(RelayControl { raw: move old, secure: move previous })
+    }
+}
+
+priv fn pump_dual(
+    mut t: libudx.Transport, mut data: libudx.Stream, mut control: RelayControl, now_ms: u64
+) -> libudx.Progress needs { std.sys.Net } fails { DirectError, std.sys.IoError } {
+    let progress = libudx.transport_pump_dual(mut t, mut data, mut control.raw, now_ms)?
+    if libudx.stream_read(mut control.raw) is .Some(chunk) {
+        let messages: Vec<Vec<u8>> = []
+        if !hyperswarm_secret_stream.feed(mut control.secure, chunk, mut messages) { fail .BadRecord }
+        // Only encrypted keepalives are expected after the channel is paired.
+        for message in messages {
+            if !message.is_empty() { fail .Disconnected }
+        }
+    }
+    if !libudx.stream_closed(data) && (libudx.stream_failed(control.raw) || libudx.stream_eof(control.raw)) {
+        fail .Disconnected
+    }
+    progress
+}
+
+priv fn relay_pump(mut c: DirectClient, now_ms: u64) -> libudx.Progress
+    needs { std.sys.Net } fails { DirectError, std.sys.IoError }
+{
+    let .Some(control) = c.relay.take() else { fail .Disconnected }
+    errdefer wipe_control(move control)
+    let progress = pump_dual(mut c.transport, mut c.raw, mut control, now_ms)?
+    let old = std.mem.replace(mut c.relay, .Some(move control))
+    if move old is .Some(extra) { wipe_control(move extra) }
+    progress
+}
+
+/// A server polls its authenticated control stream while taking opaque UDX
+/// packets from the same authorized endpoint for a distinct, paired ID.
+pub fn relay_tap(
+    mut control: DirectClient, paired_id: u32, mut packets: Vec<Vec<u8>>, mut messages: Vec<Vec<u8>>, deadline_ns: u64
+) -> DirectProgress needs { std.sys.Net, std.sys.Clock } fails { DirectError, std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { fail .TimedOut }
+    if control.relay.is_some() || control.local_id == paired_id { fail .Rejected }
+    let progress = libudx.transport_pump_tap(mut control.transport, mut control.raw, paired_id, mut packets, now / 1000000)?
+    if libudx.stream_failed(control.raw) { return .Closed }
+    parse_records(mut control, mut messages, progress)?
+}
+
+pub fn relay_send(control: DirectClient, packet: [u8]) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    libudx.transport_send(control.transport, packet)?
+}

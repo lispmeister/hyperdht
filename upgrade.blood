@@ -3,7 +3,8 @@ namespace hyperdht
 /// Transfer a finished control session's socket to a separately paired
 /// UDX stream, preserving the NAT mapping and discarding the control keys.
 pub fn direct_release(move client: DirectClient) -> std.os.Fd {
-    let DirectClient { transport, secure, .. } = client
+    let DirectClient { transport, secure, relay, .. } = client
+    if move relay is .Some(control) { wipe_control(move control) }
     hyperswarm_secret_stream.wipe(move secure)
     libudx.transport_release(move transport)
 }
