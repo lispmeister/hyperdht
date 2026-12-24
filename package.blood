@@ -2,6 +2,9 @@ Package {
     name: "hyperdht"
     version: "0.1.0"
     deps: [
-        Dep { name: "compact_encoding", source: .Path { path: "../compact-encoding" } }
+        Dep { name: "compact_encoding", source: .Path { path: "../compact-encoding" } },
+        Dep { name: "noise_handshake", source: .Path { path: "../noise-handshake" } },
+        Dep { name: "hypercore_crypto", source: .Path { path: "../hypercore-crypto" } },
+        Dep { name: "hyperswarm_secret_stream", source: .Path { path: "../hyperswarm-secret-stream" } }
     ]
 }

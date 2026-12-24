@@ -1,0 +1,59 @@
+namespace hyperdht
+
+/// HyperDHT NoiseWrap using the known responder's Ed25519 public key for IK.
+pub linear struct Noise {
+    priv ik: noise_handshake.IK
+    priv initiator: bool
+    priv rejected: bool
+}
+
+pub fn Noise.start(seed: [u8; 32], responder: Option<[u8; 32]>) -> Noise
+    needs { std.sys.Random } fails { std.os.Errno, std.crypto.Blake2bError }
+{
+    let ns = hypercore_crypto.namespace_ids(b"hyperswarm/dht", [0u8])?
+    let ik = noise_handshake.IK.start(seed, responder, ns[0])?
+    Noise { ik: move ik, initiator: responder.is_some(), rejected: false }
+}
+
+pub fn Noise.wipe(move s: Noise) {
+    let Noise { ik, .. } = move s
+    noise_handshake.IK.wipe(move ik)
+}
+
+pub fn Noise.send(mut s: Noise, payload: NoisePayload) -> Option<std.bytes.Bytes> {
+    if s.rejected { return .None }
+    let bytes = std.bytes.Bytes.new()
+    if !noise_payload_encode(mut bytes, payload) { return .None }
+    s.ik.write(bytes)
+}
+
+/// Only a fully consumed v1 payload may advance the session. The caller must
+/// check the authenticated error code and authorize the remote public key.
+pub fn Noise.recv(mut s: Noise, message: [u8]) -> Option<NoisePayload> {
+    if s.rejected { return .None }
+    s.rejected = true
+    let .Some(bytes) = s.ik.read(message) else { return .None }
+    let reader = std.bytes.Reader.new(bytes)
+    let .Some(value) = noise_payload_decode(mut reader) else { return .None }
+    if value.version != 1 || !reader.is_empty() { return .None }
+    s.rejected = false
+    .Some(move value)
+}
+
+pub fn Noise.peer(s: Noise) -> Option<[u8; 32]> {
+    if s.rejected { return .None }
+    s.ik.peer()
+}
+
+/// Split into caller-owned outputs. The caller wipes derived secrets on exit.
+/// Returns handshake hash and remote stream ID.
+pub fn Noise.finish(
+    mut s: Noise, mut tx: [u8; 32], mut rx: [u8; 32], mut holepunch_secret: [u8; 32]
+) -> Option<([u8; 64], [u8; 32])> fails { std.crypto.Blake2bError } {
+    if s.rejected { return .None }
+    let .Some(hash) = s.ik.finish(mut tx, mut rx) else { return .None }
+    let ns = hypercore_crypto.namespace_ids(b"hyperswarm/dht", [1u8])?
+    holepunch_secret = hypercore_crypto.keyed_hash(hash, ns[0])?
+    let remote_id = hyperswarm_secret_stream.stream_id(hash, !s.initiator)?
+    .Some((hash, remote_id))
+}
