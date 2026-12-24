@@ -114,7 +114,7 @@ priv fn forwarded_request(data: [u8]) -> Option<Forwarded> {
 // Reply with a FROM_SERVER (1) request carrying the client's address. The
 // rendezvous node turns it into a REPLY (4) naming the observed server.
 priv fn forward_reply(
-    listener: DirectListener, addr: std.sys.SocketAddr, tid: u16, route: Forwarder,
+    socket: std.os.Fd, addr: std.sys.SocketAddr, tid: u16, route: Forwarder,
     client: dht_rpc.Peer, target: [u8; 32], noise: [u8]
 ) needs { std.sys.Net } fails { DirectError, std.sys.IoError } {
     let body = std.bytes.Bytes.new()
@@ -127,5 +127,5 @@ priv fn forward_reply(
     request.value = .Some(std.bytes.Bytes.into_vec(move body))
     let wire = std.bytes.Bytes.new()
     if !dht_rpc.request_encode(mut wire, request) { fail .InvalidEndpoint }
-    let _ = std.sys.Net.send_to(listener.socket, addr, wire)?
+    let _ = std.sys.Net.send_to(socket, addr, wire)?
 }

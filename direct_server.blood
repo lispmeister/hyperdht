@@ -120,7 +120,7 @@ priv fn accept_handshake(
         let .Some(message) = session.send(response) else { fail .Rejected }
         check_budget(deadline_ns)?
         if via is .Some(route) {
-            forward_reply(listener, info.addr, req.tid, route, offer.peer, target, message)?
+            forward_reply(listener.socket, info.addr, req.tid, route, offer.peer, target, message)?
         } else {
             let encoded = direct_handshake_encode(true, message)
             reply_direct(listener, info.addr, from, req.tid, std.bytes.Bytes.into_vec(move encoded))?

@@ -57,3 +57,13 @@ pub fn Noise.finish(
     let remote_id = hyperswarm_secret_stream.stream_id(hash, !s.initiator)?
     .Some((hash, remote_id))
 }
+
+/// Obtain the HyperDHT holepunch secret after authenticating both Noise
+/// flights without consuming the stream split. Wipe the output after use.
+pub fn Noise.punch_key(s: Noise) -> Option<[u8; 32]> fails { std.crypto.Blake2bError } {
+    if s.rejected { return .None }
+    let .Some(hash) = s.ik.handshake_hash() else { return .None }
+    defer std.mem.volatile_zero(mut hash)
+    let ns = hypercore_crypto.namespace_ids(b"hyperswarm/dht", [1u8])?
+    .Some(hypercore_crypto.keyed_hash(hash, ns[0])?)
+}

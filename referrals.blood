@@ -1,0 +1,182 @@
+namespace hyperdht
+
+// Ephemeral FIND_PEER walks, as in HyperDHT 6.29.0 findPeer. A referral
+// only enters the verified set once that endpoint has answered our own TID
+// with an ID matching its observed source. Never advertise the NAT mapping
+// as a persistent routing node.
+priv const WALK_SEEDS: u64 = 8
+priv const WALK_ALPHA: u64 = 8
+priv const WALK_CANDIDATES: u64 = 128
+priv const WALK_QUERIES: u64 = 48
+priv const ROUTE_COPIES: u64 = 3
+
+priv struct Candidate {
+    peer: dht_rpc.Peer
+    distance: [u8; 32]
+    tried: bool
+    seed: bool
+}
+
+priv struct Verified {
+    from: dht_rpc.Peer
+    reply: dht_rpc.Response
+}
+
+priv struct Incoming {
+    from: dht_rpc.Peer
+    request: dht_rpc.Request
+}
+
+priv fn distance_to(peer: dht_rpc.Peer, target: [u8; 32]) -> Option<[u8; 32]> {
+    let .Some(id) = dht_rpc.peer_id(peer) else { return .None }
+    for i in 0..32 { id[i] ^= target[i] }
+    .Some(id)
+}
+
+priv fn offer_candidate(
+    mut list: Vec<Candidate>, peer: dht_rpc.Peer, target: [u8; 32],
+    seed: bool, allow: dht_rpc.Peer -> bool
+) {
+    if list.len() >= WALK_CANDIDATES || peer.port == 0 || !allow(peer) { return }
+    for known in list {
+        if same_peer(peer, known.peer) { return }
+    }
+    let .Some(distance) = distance_to(peer, target) else { return }
+    list.push(Candidate { peer: destination(peer), distance, tried: false, seed })
+}
+
+priv fn nearest_index(list: [Candidate]) -> Option<u64> {
+    let next = list.len()
+    for i in 0..list.len() {
+        if list[i].tried { continue }
+        if list[i].seed { return .Some(i) }
+        if next == list.len() || std.bytes.cmp(list[i].distance, list[next].distance) == .Less {
+            next = i
+        }
+    }
+    if next == list.len() { return .None }
+    .Some(next)
+}
+
+priv fn random_tid() -> u16 needs { std.sys.Random } fails { std.os.Errno } {
+    std.bytes.load_u16_le(hypercore_crypto.random_bytes(2)?, 0)
+}
+
+priv fn find_request(peer: dht_rpc.Peer, target: [u8; 32]) -> dht_rpc.Request {
+    let request = dht_rpc.Request.new(0, destination(peer), false, FIND_PEER)
+    request.target = .Some(std.slice.to_vec(target))
+    move request
+}
+
+// A forwarded handshake may arrive on the same socket as our refresh
+// replies. Bound both queued datagrams and retained bytes. The dispatcher
+// rechecks registration, target, external address and peer authorization.
+priv fn queue_request(mut pending: Vec<Incoming>, move from: dht_rpc.Peer, move request: dht_rpc.Request) {
+    if pending.len() >= 8 || request.id.is_none() || request.internal ||
+        request.command != 0 || request.token.is_some() || request.target.is_none() { return }
+    let .Some(body) = request.value else { return }
+    if body.len() > 4096 { return }
+    pending.push(Incoming { from: move from, request: move request })
+}
+
+// Each call is tracked by dht-rpc and checked against both TID and source.
+// Bound a batch to one retry so a silent seed cannot consume the entire
+// operation deadline. Keep servicing forwarded requests while waiting.
+priv fn exchange_batch(
+    socket: std.os.Fd, move requests: Vec<dht_rpc.Request>,
+    mut pending: Vec<Incoming>, stop_on: Option<[u8; 32]>, deadline_ns: u64
+) -> Vec<Verified> needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let replies: Vec<Verified> = []
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return move replies }
+    let until = now + std.num.min(deadline_ns - now, 1400000000)
+    let calls = dht_rpc.Calls.new()
+    let tid = random_tid()?
+    for request in mut requests {
+        request.tid = tid
+        tid = tid.wrapping_add(1)
+        let _ = calls.send_request(socket, request, now / 1000000)?
+    }
+    while calls.pending() != 0 && std.sys.Clock.now() < until {
+        let .Some(event) = calls.poll(socket, now_ms())? else {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        match move event {
+            .Request(from, request) => queue_request(mut pending, move from, move request),
+            .Timeout(_, _) => {},
+            .Response(from, reply) => {
+                if reply.id.is_none() || reply.error != 0 || reply.to.port == 0 { continue }
+                if stop_on is .Some(key) {
+                    if peer_matches(reply, key) {
+                        replies.clear()
+                        replies.push(Verified { from: move from, reply: move reply })
+                        break
+                    }
+                }
+                replies.push(Verified { from: move from, reply: move reply })
+            }
+        }
+    }
+    move replies
+}
+
+priv fn walk(
+    socket: std.os.Fd, seeds: [dht_rpc.Peer], key: [u8; 32], find: bool,
+    mut pending: Vec<Incoming>, deadline_ns: u64, allow: dht_rpc.Peer -> bool
+) -> Vec<Verified> needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { DirectError, std.sys.IoError, std.os.Errno }
+{
+    let .Some(target) = find_peer_target(key) else { fail .Rejected }
+    let list: Vec<Candidate> = []
+    for peer in seeds {
+        if list.len() >= WALK_SEEDS + ROUTE_COPIES { break }
+        offer_candidate(mut list, peer, target, true, allow)
+    }
+    if list.is_empty() { fail .InvalidEndpoint }
+    let stop_on: Option<[u8; 32]> = if find { .Some(key) } else { .None }
+    let verified: Vec<Verified> = []
+    let queries: u64 = 0
+    while queries < WALK_QUERIES && std.sys.Clock.now() < deadline_ns {
+        let batch: Vec<dht_rpc.Request> = []
+        while batch.len() < WALK_ALPHA && queries < WALK_QUERIES {
+            let .Some(i) = nearest_index(list) else { break }
+            list[i].tried = true
+            queries += 1
+            batch.push(find_request(list[i].peer, target))
+        }
+        if batch.is_empty() { break }
+        let replies = exchange_batch(socket, move batch, mut pending, stop_on, deadline_ns)?
+        for reply in move replies {
+            if find && peer_matches(reply.reply, key) {
+                verified.push(move reply)
+                return move verified
+            }
+            for peer in reply.reply.closer_nodes {
+                if list.len() == WALK_CANDIDATES { break }
+                if !same_peer(peer, reply.reply.to) {
+                    offer_candidate(mut list, peer, target, false, allow)
+                }
+            }
+            if !find && reply.reply.token.is_some() {
+                let .Some(distance) = distance_to(reply.from, target) else { continue }
+                let index: u64 = 0
+                for other in verified {
+                    let .Some(known) = distance_to(other.from, target) else { break }
+                    if std.bytes.cmp(distance, known) == .Less { break }
+                    index += 1
+                }
+                let .Ok(_) = try verified.insert(index, move reply) else { fail .Rejected }
+            }
+        }
+        // Once the k closest verified nodes cannot be improved, stop.
+        if verified.len() >= dht_rpc.BUCKET_SIZE {
+            let .Some(i) = nearest_index(list) else { break }
+            let .Some(furthest) = distance_to(verified[dht_rpc.BUCKET_SIZE - 1].from, target) else { break }
+            if !list[i].seed && std.bytes.cmp(list[i].distance, furthest) != .Less { break }
+        }
+    }
+    move verified
+}

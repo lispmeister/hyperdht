@@ -1,0 +1,203 @@
+namespace hyperdht
+
+// HyperDHT 6.29.0 lib/announcer.js keeps up to three active relays,
+// refreshes registrations at roughly five minutes and pings every 3 s.
+priv const REFRESH_NS: u64 = 300000000000
+priv const KEEPALIVE_NS: u64 = 3000000000
+
+/// State for one public key. The caller owns the signing seed and the UDP
+/// socket. Reuse the same registry across short accept deadlines and calls
+/// to refresh after a network change. All times are monotonic nanoseconds.
+pub struct Registry {
+    pub relays: Vec<RelayInfo>
+    priv seeds: Vec<dht_rpc.Peer>
+    priv key: [u8; 32]
+    priv refresh_ns: u64
+    priv next_ns: u64
+    priv keepalive_ns: u64
+    priv pending: Vec<Incoming>
+    priv tracked: Vec<dht_rpc.Peer>
+}
+
+priv fn remember(mut peers: Vec<dht_rpc.Peer>, peer: dht_rpc.Peer) {
+    for old in peers {
+        if same_peer(old, peer) { return }
+    }
+    peers.push(destination(peer))
+}
+
+pub fn Registry.new(bootstrap: [dht_rpc.Peer], key: [u8; 32], refresh_ns: u64) -> Registry {
+    let seeds: Vec<dht_rpc.Peer> = []
+    for peer in bootstrap {
+        if seeds.len() == WALK_SEEDS { break }
+        remember(mut seeds, peer)
+    }
+    let period = if refresh_ns == 0 { REFRESH_NS } else {
+        std.num.max(50000000u64, std.num.min(refresh_ns, REFRESH_NS))
+    }
+    Registry {
+        relays: [], seeds: move seeds, key, refresh_ns: period, next_ns: 0,
+        keepalive_ns: 0, pending: [], tracked: []
+    }
+}
+
+priv fn as_address(peer: dht_rpc.Peer) -> Address {
+    Address { host: peer.host.clone(), port: peer.port }
+}
+
+priv fn as_peer(address: Address) -> dht_rpc.Peer {
+    dht_rpc.Peer { host: address.host.clone(), port: address.port }
+}
+
+priv fn observed_on(relays: [RelayInfo], via: dht_rpc.Peer) -> Option<dht_rpc.Peer> {
+    for relay in relays {
+        if via.port == relay.relay_address.port && via.host == relay.relay_address.host {
+            return .Some(as_peer(relay.peer_address))
+        }
+    }
+    .None
+}
+
+priv fn check_registry(reg: Registry, seed: [u8; 32], deadline_ns: u64)
+    needs { std.sys.Clock } fails { DirectError }
+{
+    check_budget(deadline_ns)?
+    if reg.key != std.crypto.ed25519_public(seed) { fail .Rejected }
+}
+
+priv fn midway(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    now + (std.num.max(deadline_ns, now) - now) / 2
+}
+
+// An ANNOUNCE may have reached its destination even when the ACK is
+// missing. Track attempted registrations through explicit withdrawal.
+priv fn remove_routes(
+    mut reg: Registry, socket: std.os.Fd, pair: hypercore_crypto.KeyPair,
+    target: [u8; 32], deadline_ns: u64, allow: dht_rpc.Peer -> bool
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let queries: Vec<dht_rpc.Request> = []
+    for peer in reg.tracked {
+        if observed_on(reg.relays, peer).is_none() && allow(peer) {
+            queries.push(find_request(peer, target))
+        }
+    }
+    if queries.is_empty() { return }
+    let replies = exchange_batch(socket, move queries, mut reg.pending, .None, midway(deadline_ns))?
+    let removals: Vec<dht_rpc.Request> = []
+    for item in move replies {
+        if signed_publish(item.from, target, pair, [], true, move item.reply) is .Some(request) {
+            removals.push(move request)
+        }
+    }
+    let removed = exchange_batch(socket, move removals, mut reg.pending, .None, deadline_ns)?
+    for item in removed {
+        for i in 0..reg.tracked.len() {
+            if same_peer(item.from, reg.tracked[i]) {
+                let _ = reg.tracked.try_remove(i)
+                break
+            }
+        }
+    }
+}
+
+/// Walk from all allowed seeds and previous registrations. Publish to the
+/// closest verified relays with fresh node-specific tokens and signatures.
+/// Return true if at least one route was acknowledged during this refresh.
+pub fn Registry.refresh(
+    mut reg: Registry, socket: std.os.Fd, seed: [u8; 32], deadline_ns: u64,
+    allow: dht_rpc.Peer -> bool
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    check_registry(reg, seed, deadline_ns)?
+    std.sys.Net.set_nonblocking(socket, true)?
+    let copy = seed
+    let pair = hypercore_crypto.KeyPair.from_seed(mut copy)
+    defer hypercore_crypto.KeyPair.wipe(move pair)
+    let target = hypercore_crypto.hash(reg.key)?
+    let start: Vec<dht_rpc.Peer> = []
+    for peer in reg.seeds { remember(mut start, peer) }
+    for relay in reg.relays { remember(mut start, as_peer(relay.relay_address)) }
+    let found = walk(socket, start, reg.key, false, mut reg.pending, midway(deadline_ns), allow)?
+    let requests: Vec<dht_rpc.Request> = []
+    for item in move found {
+        if requests.len() == ROUTE_COPIES { break }
+        if signed_publish(item.from, target, pair, [], false, move item.reply) is .Some(request) {
+            remember(mut reg.tracked, item.from)
+            requests.push(move request)
+        }
+    }
+    let results = exchange_batch(socket, move requests, mut reg.pending, .None, deadline_ns)?
+    let now = std.sys.Clock.now()
+    reg.keepalive_ns = now + KEEPALIVE_NS
+    if results.is_empty() {
+        reg.next_ns = now + std.num.min(1000000000u64, reg.refresh_ns)
+        return false
+    }
+    reg.relays.clear()
+    for item in results {
+        reg.relays.push(RelayInfo {
+            relay_address: as_address(item.from), peer_address: as_address(item.reply.to)
+        })
+    }
+    reg.next_ns = now + reg.refresh_ns
+    remove_routes(mut reg, socket, pair, target, deadline_ns, allow)?
+    // Keep a bounded retirement window even when relays go offline.
+    while reg.tracked.len() > 3 * ROUTE_COPIES {
+        for i in 0..reg.tracked.len() {
+            if observed_on(reg.relays, reg.tracked[i]).is_none() {
+                let _ = reg.tracked.try_remove(i)
+                break
+            }
+        }
+    }
+    true
+}
+
+/// Withdraw the current and recently replaced routes. False means some
+/// removals were unacknowledged. The caller may retry on the same socket.
+pub fn Registry.withdraw(
+    mut reg: Registry, socket: std.os.Fd, seed: [u8; 32], deadline_ns: u64
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    check_registry(reg, seed, deadline_ns)?
+    std.sys.Net.set_nonblocking(socket, true)?
+    let copy = seed
+    let pair = hypercore_crypto.KeyPair.from_seed(mut copy)
+    defer hypercore_crypto.KeyPair.wipe(move pair)
+    let target = hypercore_crypto.hash(reg.key)?
+    reg.relays.clear()
+    reg.next_ns = 0
+    remove_routes(mut reg, socket, pair, target, deadline_ns, { _ => true })?
+    reg.pending.clear()
+    reg.tracked.is_empty()
+}
+
+priv fn maintain(
+    mut reg: Registry, socket: std.os.Fd, seed: [u8; 32], deadline_ns: u64, allow: dht_rpc.Peer -> bool
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let now = std.sys.Clock.now()
+    if now >= reg.next_ns {
+        let _ = reg.refresh(socket, seed, deadline_ns, allow)?
+        return
+    }
+    if now < reg.keepalive_ns || reg.relays.is_empty() { return }
+    let pings: Vec<dht_rpc.Request> = []
+    for relay in reg.relays {
+        let peer = as_peer(relay.relay_address)
+        if allow(peer) { pings.push(dht_rpc.Request.new(0, move peer, true, dht_rpc.PING)) }
+    }
+    let active = exchange_batch(socket, move pings, mut reg.pending, .None, deadline_ns)?
+    reg.keepalive_ns = std.sys.Clock.now() + KEEPALIVE_NS
+    if active.len() != reg.relays.len() { reg.next_ns = 0 }
+    for item in active {
+        let .Some(observed) = observed_on(reg.relays, item.from) else { continue }
+        if !same_peer(observed, item.reply.to) { reg.next_ns = 0 }
+    }
+}
