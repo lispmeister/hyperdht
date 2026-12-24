@@ -1,0 +1,89 @@
+namespace hyperdht
+
+/// Transfer a finished control session's socket to a separately paired
+/// UDX stream, preserving the NAT mapping and discarding the control keys.
+pub fn direct_release(move client: DirectClient) -> std.os.Fd {
+    let DirectClient { transport, secure, .. } = client
+    hyperswarm_secret_stream.wipe(move secure)
+    libudx.transport_release(move transport)
+}
+
+// The relay forwards opaque UDX payloads. Carry the two IK flights on the
+// paired byte stream with a bounded little-endian length prefix. The
+// underlying UDX IDs belong to the relay legs, not the end-to-end session.
+priv fn send_flight(mut session: Noise, mut raw: libudx.Stream) -> bool {
+    let payload = NoisePayload.new(0, 2)
+    payload.secret_stream = .Some(SecretStreamInfo { version: 1 })
+    let .Some(packet) = session.send(payload) else { return false }
+    if packet.len() > 4096 { return false }
+    let bytes = std.bytes.Bytes.with_capacity(2 + packet.len())
+    bytes.push_u16_le(packet.len().to_u16())
+    bytes.push_bytes(packet)
+    libudx.stream_write(mut raw, bytes)
+}
+
+priv fn receive_flight(
+    mut session: Noise, mut transport: libudx.Transport, mut raw: libudx.Stream, deadline_ns: u64
+) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { DirectError, std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { fail .TimedOut }
+        let progress = libudx.transport_pump(mut transport, mut raw, now / 1000000)?
+        if libudx.stream_failed(raw) || libudx.stream_eof(raw) { fail .Disconnected }
+        if libudx.stream_read(mut raw) is .Some(chunk) {
+            input.push_bytes(chunk)
+            if input.len() < 2 { continue }
+            let len = std.bytes.load_u16_le(input, 0).to_u64()
+            if len > 4096 || len == 0 { fail .Rejected }
+            if input.len() < len + 2 { continue }
+            let .Some(peer) = session.recv(input.view_of()[2..len + 2]) else { fail .Rejected }
+            let .Some(features) = peer.secret_stream else { fail .Rejected }
+            if peer.version != 1 || peer.error != 0 || features.version != 1 { fail .Rejected }
+            return std.slice.to_vec(input.view_of()[len + 2..])
+        }
+        if progress.blocked || (progress.sent == 0 && progress.received == 0) {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}
+
+/// Open an end-to-end authenticated stream on a paired relay socket. Both
+/// endpoints must pin the other's key independently of the relay.
+pub fn paired_connect(
+    move socket: std.os.Fd, endpoint: std.sys.SocketAddr, local_id: u32, remote_id: u32,
+    initiator: bool, seed: [u8; 32], remote: [u8; 32], deadline_ns: u64
+) -> DirectClient needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let transport = libudx.transport_adopt(move socket, endpoint)?
+    errdefer libudx.transport_close(move transport)
+    let raw = libudx.stream_new(local_id, remote_id, 0, 0)
+    let known: Option<[u8; 32]> = if initiator { .Some(remote) } else { .None }
+    let session = Noise.start(seed, known)?
+    defer Noise.wipe(move session)
+    if initiator && !send_flight(mut session, mut raw) { fail .Rejected }
+    let rest = receive_flight(mut session, mut transport, mut raw, deadline_ns)?
+    let .Some(key) = session.peer() else { fail .Rejected }
+    if !std.crypto.ct_eq_fixed(remote, key) { fail .Rejected }
+    if !initiator && (!rest.is_empty() || !send_flight(mut session, mut raw)) { fail .Rejected }
+    let tx: [u8; 32] = [0; 32]
+    let rx: [u8; 32] = [0; 32]
+    let secret: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut tx)
+    defer std.mem.volatile_zero(mut rx)
+    defer std.mem.volatile_zero(mut secret)
+    let .Some((hash, _)) = session.finish(mut tx, mut rx, mut secret)? else { fail .Rejected }
+    let opening = std.bytes.Bytes.new()
+    let secure = hyperswarm_secret_stream.open(initiator, tx, rx, hash, mut opening)?
+    errdefer hyperswarm_secret_stream.wipe(move secure)
+    let early: Vec<Vec<u8>> = []
+    if !rest.is_empty() && !hyperswarm_secret_stream.feed(mut secure, rest, mut early) {
+        fail .BadRecord
+    }
+    if !libudx.stream_write(mut raw, opening) { fail .Disconnected }
+    DirectClient {
+        local_id, remote_id, remote_key: remote, endpoint,
+        transport: move transport, raw: move raw, secure: move secure, read_done: false, buffered: move early
+    }
+}

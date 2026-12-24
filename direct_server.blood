@@ -129,6 +129,6 @@ pub fn direct_accept(
     let transport = libudx.transport_adopt(move socket, endpoint)?
     DirectClient {
         local_id, remote_id, remote_key, endpoint,
-        transport: move transport, raw: move raw, secure: move secure, read_done: false
+        transport: move transport, raw: move raw, secure: move secure, read_done: false, buffered: []
     }
 }

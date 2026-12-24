@@ -60,6 +60,7 @@ pub linear struct DirectClient {
     priv raw: libudx.Stream
     priv secure: hyperswarm_secret_stream.Stream
     priv read_done: bool
+    priv buffered: Vec<Vec<u8>>
 }
 
 priv fn direct_request(
@@ -222,7 +223,7 @@ priv fn connect_route(
     let remote_id = udx.id.to_u32()
     DirectClient {
         local_id, remote_id, remote_key: key, endpoint: server_addr,
-        transport: move transport, raw: move raw, secure: move secure, read_done: false
+        transport: move transport, raw: move raw, secure: move secure, read_done: false, buffered: []
     }
 }
 
@@ -272,6 +273,10 @@ pub fn direct_pump(
 ) -> DirectProgress needs { std.sys.Net, std.sys.Clock } fails { DirectError, std.sys.IoError } {
     let now = std.sys.Clock.now()
     if now >= deadline_ns { fail .TimedOut }
+    if !c.buffered.is_empty() {
+        while c.buffered.try_remove(0) is .Some(message) { messages.push(move message) }
+        return .Progress
+    }
     let progress = libudx.transport_pump(mut c.transport, mut c.raw, now / 1000000)?
     if libudx.stream_failed(c.raw) { fail .Disconnected }
     if libudx.stream_read(mut c.raw) is .Some(chunk) {

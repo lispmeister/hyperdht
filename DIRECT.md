@@ -84,3 +84,9 @@ same port for another peer after closing the previous stream.
 This is a single-connection listener. It does not publish an announcement
 or service overlapping clients. If the handshake reply is lost after the
 socket switches to UDX, the initiating peer may need to reconnect.
+
+## Paired UDX streams
+
+`direct_release` wipes the SecretStream and returns the bound UDP descriptor after a control stream finishes. Use `paired_connect` to open a second, independent encrypted session on a UDX pair. Each side must supply its local stream ID, the relay's assigned stream ID, the relay endpoint and the pinned end-to-end remote key. This mode frames the two IK flights on the reliable byte stream with a little-endian 16-bit length, limited to 4096 bytes. Extra bytes coalesced with the reply are passed to SecretStream, including any early application records. Both roles return the usual `DirectClient`.
+
+This framing is for Blood peers. JavaScript peers use the standard direct or rendezvous handshake described above.
