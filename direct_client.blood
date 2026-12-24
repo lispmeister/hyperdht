@@ -15,6 +15,11 @@ priv struct RouteReply {
     server: Option<dht_rpc.Peer>
 }
 
+// A registration can expire after FIND_PEER. A relay with no remaining
+// route replies successfully without a value (HyperDHT lib/router.js).
+@derive(Copy)
+priv struct RouteUnavailable {}
+
 priv fn route_envelope(reply: bool, bytes: [u8]) -> Option<RouteReply> {
     let r = std.bytes.Reader.new(bytes)
     let .Some(flags) = compact_encoding.uint_decode(mut r) else { return .None }
@@ -79,12 +84,12 @@ priv fn direct_request(
 
 priv fn direct_response(
     peer: dht_rpc.Peer, tid: u16, data: [u8]
-) -> Option<RouteReply> fails { DirectError } {
+) -> Option<RouteReply> fails { DirectError, RouteUnavailable } {
     let reader = std.bytes.Reader.new(data)
     let .Some(reply) = dht_rpc.response_decode(mut reader, peer) else { return .None }
     if reply.tid != tid { return .None }
     if reply.error != 0 { fail .Rejected }
-    let .Some(value) = reply.value else { fail .Rejected }
+    let .Some(value) = reply.value else { fail RouteUnavailable {} }
     let .Some(message) = route_envelope(true, value) else { fail .Rejected }
     .Some(move message)
 }
@@ -92,7 +97,7 @@ priv fn direct_response(
 priv fn direct_wait(
     socket: std.os.Fd, endpoint: std.sys.SocketAddr, peer: dht_rpc.Peer, request: [u8],
     tid: u16, local_id: u32, mut early: Vec<EarlyPacket>, deadline_ns: u64
-) -> RouteReply needs { std.sys.Clock, std.sys.Net } fails { DirectError, std.sys.IoError } {
+) -> RouteReply needs { std.sys.Clock, std.sys.Net } fails { DirectError, RouteUnavailable, std.sys.IoError } {
     let input = std.bytes.Bytes.with_capacity(65535)
     let attempts: u64 = 0
     let sent: u64 = 0
@@ -160,7 +165,10 @@ priv fn direct_bind(
     }
     let .Some(flight) = session.send(payload) else { fail .Rejected }
     let request = direct_request(peer, remote, tid, flight)?
-    response = direct_wait(socket, endpoint, peer, request, tid, local_id, mut early, deadline_ns)?
+    response = direct_wait(socket, endpoint, peer, request, tid, local_id, mut early, deadline_ns) catch {
+        RouteUnavailable {} => fail .Rejected,
+        _ => ?
+    }
     if response.server.is_some() != relayed { fail .Rejected }
     if response.server is .Some(server) {
         if !allow(server) { fail .Rejected }

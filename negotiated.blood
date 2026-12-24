@@ -52,7 +52,7 @@ pub fn negotiate(
     check_budget(deadline_ns)?
     std.sys.Net.set_nonblocking(socket, true)?
     // A verified node can still hold an old registration. Retry only
-    // unanswered handshakes, never authenticated rejections. An inactive
+    // timeouts and missing routes, never authenticated rejections. An inactive
     // forwarding node may still supply a useful closer-node referral.
     let excluded: Vec<dht_rpc.Peer> = []
     while excluded.len() < ROUTE_COPIES {
@@ -69,6 +69,7 @@ pub fn negotiate(
         remember(mut excluded, route.from)
         let result = negotiate_route(socket, seed, remote, move route, mut payload, until, allow) catch {
             DirectError.TimedOut => continue,
+            RouteUnavailable {} => continue,
             _ => ?
         }
         return move result
@@ -80,7 +81,7 @@ priv fn negotiate_route(
     socket: std.os.Fd, seed: [u8; 32], remote: [u8; 32], move route: Verified,
     mut payload: NoisePayload, deadline_ns: u64, allow: dht_rpc.Peer -> bool
 ) -> Negotiated needs { std.sys.Random, std.sys.Net, std.sys.Clock }
-    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+    fails { DirectError, RouteUnavailable, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
     let .Ok(ip) = try std.sys.Ipv4Addr.parse(route.from.host) else { fail .InvalidEndpoint }
     let rendezvous = std.sys.SocketAddr.v4(ip, route.from.port)

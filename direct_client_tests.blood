@@ -43,7 +43,11 @@ test "direct: response transaction, server errors and missing noise" {
     let wire = std.bytes.Bytes.new()
     assert dht_rpc.response_encode(mut wire, reply)
     assert direct_response(from, 24, wire)?.is_none()
-    assert (try direct_response(from, 23, wire)).is_err()
+    let unavailable = try {
+        let _ = direct_response(from, 23, wire)?
+        false
+    } catch { RouteUnavailable {} => true, _ => ? }
+    assert unavailable
     wire.clear()
     let envelope = direct_handshake_encode(true, b"response")
     reply.value = .Some(std.bytes.Bytes.into_vec(move envelope))
@@ -52,7 +56,11 @@ test "direct: response transaction, server errors and missing noise" {
     reply.error = 2
     wire.clear()
     assert dht_rpc.response_encode(mut wire, reply)
-    assert (try direct_response(from, 23, wire)).is_err()
+    let rejected = try {
+        let _ = direct_response(from, 23, wire)?
+        false
+    } catch { DirectError.Rejected => true, _ => ? }
+    assert rejected
 }
 
 test "direct: require successful v1 UDX and secret stream negotiation" {
