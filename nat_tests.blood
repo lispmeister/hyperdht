@@ -1,0 +1,25 @@
+namespace hyperdht
+
+test "NAT: a probe is exactly one zero byte from the expected IPv4 mapping" {
+    let peer = std.sys.SocketAddr.localhost(14001)
+    assert nat_target(peer)
+    assert !nat_target(std.sys.SocketAddr.localhost(0))
+    assert !nat_target(std.sys.SocketAddr.localhost_v6(14001))
+    assert !nat_target(std.sys.SocketAddr.unspecified(14001))
+    assert !nat_target(std.sys.SocketAddr.parse("224.0.0.1:14001")?)
+    assert nat_probe(peer, peer, [0u8])
+    assert !nat_probe(peer, peer, b"")
+    assert !nat_probe(peer, peer, [1u8])
+    assert !nat_probe(peer, peer, [0u8, 0])
+    assert !nat_probe(peer, std.sys.SocketAddr.localhost(14002), [0u8])
+    assert !nat_probe(peer, std.sys.SocketAddr.parse("127.0.0.2:14001")?, [0u8])
+}
+
+test "NAT: bounded cadence for a consistent mapping" {
+    for n in 0..10 {
+        assert nat_due(n * 1000, n)
+        assert !nat_due(n * 1000 + 999, n + 1)
+    }
+    assert !nat_due(10000, 10)
+    assert !nat_due(15000, 1)
+}

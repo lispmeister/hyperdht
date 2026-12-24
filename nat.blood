@@ -1,0 +1,60 @@
+namespace hyperdht
+
+// HyperDHT 6.29.0 lib/holepuncher.js: one zero byte, ten attempts at
+// one-second intervals for a verified destination with a stable mapping.
+priv const PROBE_INTERVAL_MS: u64 = 1000
+priv const PROBE_ATTEMPTS: u64 = 10
+
+priv fn nat_target(peer: std.sys.SocketAddr) -> bool {
+    let .V4 { ip, port } = peer else { return false }
+    let first = ip.octets()[0]
+    port > 0 && first != 0 && first < 224
+}
+
+priv fn nat_probe(peer: std.sys.SocketAddr, from: std.sys.SocketAddr, bytes: [u8]) -> bool {
+    from == peer && bytes.len() == 1 && bytes[0] == 0
+}
+
+priv fn nat_due(elapsed_ms: u64, sent: u64) -> bool {
+    let slot = elapsed_ms / PROBE_INTERVAL_MS
+    slot >= sent && slot < PROBE_ATTEMPTS
+}
+
+/// Punch a single known, stable IPv4 mapping from a dedicated bound socket.
+/// Arrange the same call on the other peer. The caller must authorize the
+/// target. A matching probe confirms reachability only, never peer identity.
+///
+/// Consumes datagrams during setup, leaves the socket open and nonblocking
+/// for the direct connection. Both endpoints send a final reply to handle
+/// the race where one initial probe arrived before the opposite NAT opened.
+pub fn punch_consistent(socket: std.os.Fd, peer: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    if !nat_target(peer) { return false }
+    std.sys.Net.set_nonblocking(socket, true)?
+    let start = std.sys.Clock.now()
+    let sent: u64 = 0
+    let bytes = std.bytes.Bytes.with_capacity(65535)
+    loop {
+        let elapsed = (std.sys.Clock.now() - start) / 1000000
+        if elapsed >= PROBE_ATTEMPTS * PROBE_INTERVAL_MS { return false }
+        if nat_due(elapsed, sent) {
+            let _ = std.sys.Net.send_to(socket, peer, [0u8])?
+            sent = elapsed / PROBE_INTERVAL_MS + 1
+        }
+        bytes.clear()
+        let received = try std.sys.Net.recv_from(socket, mut bytes, 65535)
+        match move received {
+            .Ok(info) => {
+                if nat_probe(peer, info.addr, bytes) {
+                    let _ = std.sys.Net.send_to(socket, peer, [0u8])?
+                    return true
+                }
+            },
+            .Err(err) => {
+                if err.kind != .WouldBlock && !err.is_interrupted() { fail move err }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+}
