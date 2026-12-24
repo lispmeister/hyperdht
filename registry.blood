@@ -70,6 +70,27 @@ priv fn midway(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
     now + (std.num.max(deadline_ns, now) - now) / 2
 }
 
+// Keep active routes and the most recent attempted registrations, even
+// when every response is lost or the deadline interrupts an update.
+priv fn track_registration(mut reg: Registry, peer: dht_rpc.Peer) {
+    for i in 0..reg.tracked.len() {
+        if same_peer(reg.tracked[i], peer) {
+            let _ = reg.tracked.try_remove(i)
+            break
+        }
+    }
+    reg.tracked.push(destination(peer))
+    // Keep a bounded retirement window even when relays go offline.
+    while reg.tracked.len() > 3 * ROUTE_COPIES {
+        for i in 0..reg.tracked.len() {
+            if observed_on(reg.relays, reg.tracked[i]).is_none() {
+                let _ = reg.tracked.try_remove(i)
+                break
+            }
+        }
+    }
+}
+
 // An ANNOUNCE may have reached its destination even when the ACK is
 // missing. Track attempted registrations through explicit withdrawal.
 priv fn remove_routes(
@@ -126,7 +147,7 @@ pub fn Registry.refresh(
     for item in move found {
         if requests.len() == ROUTE_COPIES { break }
         if signed_publish(item.from, target, pair, [], false, move item.reply) is .Some(request) {
-            remember(mut reg.tracked, item.from)
+            track_registration(mut reg, item.from)
             requests.push(move request)
         }
     }
@@ -145,15 +166,6 @@ pub fn Registry.refresh(
     }
     reg.next_ns = now + reg.refresh_ns
     remove_routes(mut reg, socket, pair, target, deadline_ns, allow)?
-    // Keep a bounded retirement window even when relays go offline.
-    while reg.tracked.len() > 3 * ROUTE_COPIES {
-        for i in 0..reg.tracked.len() {
-            if observed_on(reg.relays, reg.tracked[i]).is_none() {
-                let _ = reg.tracked.try_remove(i)
-                break
-            }
-        }
-    }
     true
 }
 

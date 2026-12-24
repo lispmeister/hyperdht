@@ -114,3 +114,55 @@ This one-shot registration accepts a single routed connection. It has no
 NAT mapping, automatic refresh or withdrawal. A subsequent registration
 for the same key replaces the route at the seed. Otherwise the route
 can persist at the seed until expiry.
+
+## Maintained registrations and NAT negotiation
+
+Use `Registry.new(bootstrap, public_key, refresh_ns)` to retain signed
+registrations across sessions. Bind an IPv4 UDP descriptor once. Calls
+borrow it and set it nonblocking. Each descriptor must have one reader.
+Pass absolute `std.sys.Clock.now()` deadlines and an endpoint filter
+covering the configured seeds, their referrals and the remote peer.
+
+1. Call `registry.refresh(socket, seed, deadline_ns, allow)` on startup or
+   after the local address changes. True means at least one signed ANNOUNCE
+   was acknowledged. Each entry in `registry.relays` contains both the
+   forwarding node and its observation of this socket's external mapping.
+2. Call `registry.accept(socket, seed, move payload, deadline_ns, allow, authorize)`.
+   It refreshes while waiting, keeps NAT mappings active with three-second
+   pings, and authenticates a forwarded Noise IK offer before passing the
+   initiator key to `authorize`. A timeout leaves the socket and registry
+   available for another accept or graceful shutdown. Zero refresh interval
+   selects five minutes. Explicit intervals are clamped to 50 ms through
+   five minutes.
+3. On the initiator, call `negotiate(socket, seed, remote, bootstrap, move payload,
+   deadline_ns, allow)`. Discovery sends ephemeral FIND_PEER requests in
+   parallel batches, verifies source, TID and node ID, and follows filtered
+   referrals in XOR distance order. The walk bounds its queue at 128
+   candidates, 48 requests and eight outstanding calls. The responder key
+   must match the pinned public key.
+4. Both sides return a linear `Negotiated` with the authenticated remote
+   endpoint, the local observation, the relay and the peer's Noise payload.
+   The caller still owns the socket. For stable mappings advertise firewall
+   2 and have the responder set `payload.holepunch` to an ID with empty
+   relays. Accept fills in the current registered relays. Call
+   `coordinated_punch(socket, h, local_public_key, local_id, deadline_ns)`
+   on both ends. The ID is ignored on the initiator. Two secretbox rounds
+   through the chosen relay verify token echoes before either peer issues
+   a one-byte UDP probe. Only the authenticated endpoint is probed, at
+   most ten times. Unknown and random mappings return false. A failed
+   punch leaves the unsplit session available for a trusted relay.
+5. For a confirmed route call `negotiated_open(move socket, move h, endpoint,
+   deadline_ns)`. Otherwise finish the Noise session via the chosen relay
+   and call `negotiated_wipe(move h)`, or wipe it and close the socket.
+   After pumping a direct stream through closure, `direct_release(move client)`
+   returns the original descriptor. Refresh if a long transfer interrupted
+   maintenance. One descriptor serves one negotiated stream at a time.
+6. On shutdown call `registry.withdraw(socket, seed, deadline_ns)` and close
+   the socket. Withdrawal obtains fresh tokens and signs UNANNOUNCE for the
+   active and recently attempted registrations. False indicates missing
+   acknowledgments and permits a retry. The registry tracks up to nine
+   attempts including its active routes. Unreachable retired routes outside
+   this window expire on their forwarding nodes.
+
+Wire references under HyperDHT 6.29.0 include `lib/announcer.js`,
+`lib/secure-payload.js`, `lib/router.js`, `lib/connect.js` and `lib/server.js`.

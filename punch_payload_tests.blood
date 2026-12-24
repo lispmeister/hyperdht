@@ -1,0 +1,38 @@
+namespace hyperdht
+
+// compact-encoding + hyperdht 6.29.0 messages.holepunchPayload,
+// sodium-universal crypto_secretbox_easy and messages.holepunch.
+// Public fixture uses key 42 x 32 and nonce 7 x 24.
+priv const HP_JS: str = "0102fdf301730707070707070707070707070707070707070707070707070a632502876ddf278520ac0098251b64a7baff27231a93213aa7f4bdb6a36c9970f1615ab7d9af73a7436837ae251efcd38a0ef6de29c7f8192e595d997ab76b3b64df5152732c554d385262df82b7097b5b9200c58ca8ceb6177b7f000001d204"
+
+test "holepunch: encrypted commit and relay envelope match JavaScript" {
+    let key: [u8; 32] = [42; 32]
+    let sender = dht_rpc.Peer { host: "127.0.0.1", port: 1234 }
+    let peer = dht_rpc.Peer { host: "127.0.0.1", port: 4321 }
+    let commit = Punch { round: 1, firewall: 2, punching: true, token: .Some([8; 32]), echo: .Some([9; 32]) }
+    let packet = punch_seal(key, [7; 24], commit, sender, .None).get()?
+    let body = punch_body(2, 499, packet, sender).get()?
+    assert std.enc.hex_str(body) == HP_JS
+    let js = std.enc.hex_decode_vec(HP_JS)?
+    let cipher = punch_envelope(js, 2, 499, sender).get()?
+    let decoded = punch_open(key, cipher, peer, sender).get()?
+    assert decoded.round == 1 && decoded.punching && decoded.firewall == 2
+    assert punch_echo([8; 32], decoded.token) && punch_echo([9; 32], decoded.echo)
+    assert !punch_echo([7; 32], decoded.echo) && !punch_echo([9; 32], .None)
+}
+
+test "holepunch: reject redirected, truncated and altered control packets" {
+    let sender = dht_rpc.Peer { host: "127.0.0.1", port: 1234 }
+    let peer = dht_rpc.Peer { host: "127.0.0.1", port: 4321 }
+    let js = std.enc.hex_decode_vec(HP_JS)?
+    for i in 0..js.len() {
+        assert punch_envelope(js[..i], 2, 499, sender).is_none()
+    }
+    assert punch_envelope(js, 2, 500, sender).is_none()
+    assert punch_envelope(js, 4, 499, sender).is_none()
+    assert punch_envelope(js, 2, 499, peer).is_none()
+    let cipher = punch_envelope(js, 2, 499, sender).get()?
+    assert punch_open([42; 32], cipher, sender, peer).is_none()
+    cipher[28] ^= 1
+    assert punch_open([42; 32], cipher, peer, sender).is_none()
+}

@@ -1,0 +1,54 @@
+namespace hyperdht
+
+priv fn fixture_peer(port: u16) -> dht_rpc.Peer {
+    dht_rpc.Peer { host: "127.0.0.1", port }
+}
+
+test "rendezvous: filter and deduplicate referrals, then choose nearest untried IDs" {
+    let list: Vec<Candidate> = []
+    let target = dht_rpc.peer_id(fixture_peer(4000)).get()?
+    offer_candidate(mut list, fixture_peer(4001), target, false, { _ => true })
+    offer_candidate(mut list, fixture_peer(4000), target, false, { _ => true })
+    offer_candidate(mut list, fixture_peer(4001), target, false, { _ => true })
+    offer_candidate(mut list, fixture_peer(4002), target, false, { _ => false })
+    offer_candidate(mut list, fixture_peer(0), target, true, { _ => true })
+    assert list.len() == 2 && nearest_index(list) == .Some(1)
+    list[1].tried = true
+    assert nearest_index(list) == .Some(0)
+    list[0].tried = true
+    assert nearest_index(list).is_none()
+}
+
+test "rendezvous: cap unacknowledged registrations without losing active routes" {
+    let active = fixture_peer(3001)
+    let reg = Registry.new([], [0; 32], 0)
+    reg.relays.push(RelayInfo {
+        relay_address: as_address(active), peer_address: as_address(fixture_peer(3002))
+    })
+    track_registration(mut reg, active)
+    for i in 0..50 {
+        let peer = fixture_peer(4000 + i.to_u16())
+        track_registration(mut reg, peer)
+        track_registration(mut reg, peer)
+    }
+    assert reg.tracked.len() == 3 * ROUTE_COPIES
+    assert same_peer(reg.tracked[0], active)
+    assert reg.tracked[1].port == 4042 && reg.tracked[8].port == 4049
+}
+
+test "rendezvous: only bounded verified external forwarding requests can queue during refresh" {
+    let pending: Vec<Incoming> = []
+    let invalid = dht_rpc.Request.new(1, fixture_peer(3001), false, 0)
+    invalid.value = .Some([42])
+    invalid.target = .Some(std.slice.to_vec([1u8; 32]))
+    queue_request(mut pending, fixture_peer(4000), move invalid)
+    assert pending.is_empty()
+    for i in 0..20 {
+        let req = dht_rpc.Request.new(i.to_u16(), fixture_peer(3001), false, 0)
+        req.id = .Some(std.slice.to_vec([2u8; 32]))
+        req.target = .Some(std.slice.to_vec([1u8; 32]))
+        req.value = .Some([42])
+        queue_request(mut pending, fixture_peer(4000), move req)
+    }
+    assert pending.len() == 8
+}
