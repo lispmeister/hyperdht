@@ -1,0 +1,204 @@
+namespace hyperdht
+
+// Wire records are bounded to 32 + 1 + 3*6 bytes after authentication.
+priv struct CachedPeer {
+    record: Vec<u8>
+    refresh: Option<Vec<u8>>
+    sequence: u64
+    direct: bool
+}
+
+priv struct Topic {
+    peers: Map<str, CachedPeer>
+    bump: u64
+    bump_ms: u64
+}
+
+priv struct Expiry {
+    topic: str
+    key: str
+    updated_ms: u64
+}
+
+/// Each live (target, public key) has exactly one expiry entry and at most
+/// one refresh commitment. Sequence numbers order simultaneous arrivals.
+pub struct PeerCache {
+    priv topics: std.BTreeMap<str, Topic>
+    priv expiry: std.BTreeMap<u64, Expiry>
+    priv sequence: u64
+    priv clock_ms: u64
+    priv capacity: u64
+    priv ttl_ms: u64
+}
+
+pub fn PeerCache.new() -> PeerCache {
+    PeerCache.with_limits(65536, 20 * 60 * 1000)
+}
+
+pub fn PeerCache.with_limits(capacity: u64, ttl_ms: u64) -> PeerCache {
+    PeerCache {
+        topics: std.BTreeMap.new<str, Topic>(),
+        expiry: std.BTreeMap.new<u64, Expiry>(),
+        sequence: 0, clock_ms: 0, capacity, ttl_ms
+    }
+}
+
+pub fn PeerCache.len(cache: PeerCache) -> u64 { cache.expiry.len() }
+
+priv fn forget(mut cache: PeerCache, topic: str, key: str) {
+    let .Some(bucket) = cache.topics.remove(topic) else { return }
+    if bucket.peers.remove(key) is .Some(entry) {
+        let _ = cache.expiry.remove(entry.sequence)
+    }
+    if !bucket.peers.is_empty() { cache.topics.insert(topic.clone(), move bucket) }
+}
+
+/// Expiry is lazy. A wall clock adjustment cannot revive expired records.
+pub fn PeerCache.expire(mut cache: PeerCache, now_ms: u64) {
+    if now_ms > cache.clock_ms { cache.clock_ms = now_ms }
+    loop {
+        let .Some((_, oldest)) = cache.expiry.first_key_value_cloned() else { return }
+        if cache.len() <= cache.capacity && cache.clock_ms - oldest.updated_ms < cache.ttl_ms { return }
+        forget(mut cache, oldest.topic, oldest.key)
+    }
+}
+
+priv fn store_record(
+    mut cache: PeerCache, topic: str, move entry: CachedPeer, bump: u64
+) -> bool {
+    if cache.capacity == 0 || cache.ttl_ms == 0 || cache.sequence == std.u64.MAX { return false }
+    let key = std.enc.hex_str(entry.record[..32])
+    let bucket = cache.topics.remove(topic).unwrap_or(Topic {
+        peers: Map.new<str, CachedPeer>(), bump: 0, bump_ms: 0
+    })
+    if bucket.peers.remove(key) is .Some(old) {
+        let _ = cache.expiry.remove(old.sequence)
+    }
+    if cache.clock_ms - bucket.bump_ms >= cache.ttl_ms { bucket.bump = 0 }
+    if !entry.direct {
+        let next = record_bump(bucket.bump, bump, cache.clock_ms)
+        if next > bucket.bump {
+            bucket.bump = next
+            bucket.bump_ms = cache.clock_ms
+        }
+    }
+    cache.sequence += 1
+    entry.sequence = cache.sequence
+    cache.expiry.insert(entry.sequence, Expiry {
+        topic: topic.clone(), key: key.clone(), updated_ms: cache.clock_ms
+    })
+    bucket.peers.insert(move key, move entry)
+    cache.topics.insert(topic.clone(), move bucket)
+    let now = cache.clock_ms
+    cache.expire(now)
+    true
+}
+
+priv fn lookup_record(cache: PeerCache, topic: str, direct_only: bool) -> Option<Vec<u8>> {
+    let .Some(bucket) = cache.topics.get_view(topic) else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    let count: u64 = 0
+    let direct: Option<Vec<u8>> = .None
+    for peer in bucket.peers.values_view() {
+        if peer.direct {
+            if direct_only { return .Some(peer.record.clone()) }
+            direct = .Some(peer.record.clone())
+        } else if !direct_only {
+            out.push_bytes(peer.record)
+            count += 1
+            if count == 20 { break }
+        }
+    }
+    if direct_only { return .None }
+    if count < 20 && direct is .Some(record) {
+        out.push_bytes(record)
+        count += 1
+    }
+    if count == 0 { return .None }
+    // lookupRawReply is a count, concatenated peer records, then bump.
+    out.set(0, count.to_u8())
+    let bump = if cache.clock_ms - bucket.bump_ms < cache.ttl_ms { bucket.bump } else { 0 }
+    compact_encoding.uint_encode(mut out, bump)
+    .Some(out.into_vec())
+}
+
+priv fn refresh_record(mut cache: PeerCache, topic: str, candidate: [u8]) -> bool {
+    if candidate.len() != 32 { return false }
+    let .Ok(commitment) = try hypercore_crypto.hash(candidate) else { return false }
+    let .Some(bucket) = cache.topics.get_view(topic) else { return false }
+    for peer in bucket.peers.values_view() {
+        if peer.refresh is .Some(stored) {
+            if std.crypto.ct_eq(stored, commitment) {
+                let renewed = CachedPeer {
+                    record: peer.record.clone(),
+                    refresh: .Some(std.slice.to_vec(candidate)),
+                    sequence: 0, direct: peer.direct
+                }
+                return store_record(mut cache, topic, move renewed, 0)
+            }
+        }
+    }
+    false
+}
+
+priv fn apply_write(
+    mut cache: PeerCache, request: dht_rpc.Request, target: [u8], token: [u8], local_id: [u8; 32]
+) -> bool {
+    let .Some(bytes) = request.value else { return false }
+    let reader = std.bytes.Reader.new(bytes)
+    let .Some(ann) = announce_decode(mut reader) else { return false }
+    if !reader.is_empty() { return false }
+    let topic = std.enc.hex_str(target)
+    if ann.peer.is_none() {
+        if request.command != ANNOUNCE || ann.signature.is_some() || ann.bump != 0 { return false }
+        let .Some(candidate) = ann.refresh else { return false }
+        return refresh_record(mut cache, topic, candidate)
+    }
+    if !verify_announce(ann, request.command, target, token, local_id) { return false }
+    let .Some(peer) = ann.peer else { return false }
+    if request.command == UNANNOUNCE {
+        forget(mut cache, topic, std.enc.hex_str(peer.public_key))
+        return true
+    }
+    let .Some(address) = find_peer_target(peer.public_key) else { return false }
+    let record = std.bytes.Bytes.new()
+    if !peer_encode(mut record, stored_peer(move peer)) { return false }
+    let entry = CachedPeer {
+        record: record.into_vec(), refresh: move ann.refresh, sequence: 0, direct: address[..] == target
+    }
+    store_record(mut cache, topic, move entry, ann.bump)
+}
+
+/// Serve external HyperDHT peer commands from a validated DHT-RPC datagram.
+/// Supply the UDP sender, the local node ID and its current/previous secrets.
+/// The routing layer may add closer nodes to read responses.
+pub fn PeerCache.reply(
+    mut cache: PeerCache, from: dht_rpc.Peer, request: dht_rpc.Request,
+    local_id: [u8; 32], current: [u8; 32], previous: [u8; 32], now_ms: u64
+) -> Option<dht_rpc.Response> {
+    if request.internal || from.port == 0 || (try std.sys.Ipv4Addr.parse(from.host)).is_err() { return .None }
+    if request.command < FIND_PEER || request.command > UNANNOUNCE { return .None }
+    let .Some(target) = request.target else { return .None }
+    if target.len() != 32 { return .None }
+    cache.expire(now_ms)
+    let reply = dht_rpc.Response.new(request.tid, dht_rpc.Peer { host: from.host.clone(), port: from.port })
+    reply.id = .Some(std.slice.to_vec(local_id))
+    if request.token is .Some(token) {
+        if !dht_rpc.valid_token(from.host, token, current, previous) {
+            let .Some(fresh) = dht_rpc.token(from.host, current) else { return .None }
+            reply.error = dht_rpc.INVALID_TOKEN
+            reply.token = .Some(std.slice.to_vec(fresh))
+            return .Some(move reply)
+        }
+    }
+    if request.command == LOOKUP || request.command == FIND_PEER {
+        let .Some(fresh) = dht_rpc.token(from.host, current) else { return .None }
+        reply.token = .Some(std.slice.to_vec(fresh))
+        reply.value = lookup_record(cache, std.enc.hex_str(target), request.command == FIND_PEER)
+    } else {
+        let .Some(token) = request.token else { return .None }
+        if !apply_write(mut cache, request, target, token, local_id) { return .None }
+    }
+    .Some(move reply)
+}
