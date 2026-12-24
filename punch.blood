@@ -3,7 +3,7 @@ namespace hyperdht
 // HyperDHT 6.29.0 lib/{connect,server,router}.js. Probe the negotiated
 // mapping via the same relay, then commit with mutual token echoes.
 priv fn punch_request(
-    h: Negotiated, key: [u8; 32], target: [u8; 32], id: u64, tid: u16, state: Punch
+    h: Negotiated, key: [u8; 32], target: [u8; 32], id: u64, tid: u16, state: Punch, peer: dht_rpc.Peer
 ) -> dht_rpc.Request needs { std.sys.Random } fails { DirectError, std.os.Errno } {
     let nonce: [u8; 24] = [0; 24]
     let _ = std.slice.copy_bytes(mut nonce, hypercore_crypto.random_bytes(24)?)
@@ -13,19 +13,21 @@ priv fn punch_request(
     let .Some(boxed) = punch_seal(key, nonce, state, h.observed, remote) else { fail .InvalidEndpoint }
     let request = dht_rpc.Request.new(tid, destination(h.relay), false, PEER_HOLEPUNCH)
     request.target = .Some(std.slice.to_vec(target))
-    request.value = punch_body(if h.initiator { 0 } else { 1 }, id, boxed, h.endpoint)
+    request.value = punch_body(if h.initiator { 0 } else { 1 }, id, boxed, peer)
     if request.value.is_none() { fail .InvalidEndpoint }
     move request
 }
 
 priv fn punch_initiate(
-    socket: std.os.Fd, h: Negotiated, secret: [u8; 32], challenge: [u8; 32], deadline_ns: u64
+    socket: std.os.Fd, h: Negotiated, secret: [u8; 32], challenge: [u8; 32], deadline_ns: u64,
+    allow: dht_rpc.Peer -> bool
 ) -> bool needs { std.sys.Random, std.sys.Net, std.sys.Clock }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
     let .Some(hp) = h.payload.holepunch else { return false }
     let .Some(server) = observed_on(hp.relays, h.relay) else { return false }
-    if !same_peer(server, h.endpoint) { return false }
+    if server.host != h.endpoint.host || !allow(server) || server.port == 0 { return false }
+    if server.port != h.endpoint.port && h.payload.firewall != 0 { return false }
     let target = hypercore_crypto.hash(h.remote_key)?
     let echo: Option<[u8; 32]> = .None
     for round in 0..2 {
@@ -33,7 +35,10 @@ priv fn punch_initiate(
             round, firewall: h.firewall, punching: round == 1, echo,
             token: if round == 0 { .None } else { .Some(challenge) }
         }
-        let request = punch_request(h, secret, target, hp.id, 0, state)?
+        // The first probe reaches the registered socket. Its reply must
+        // name the same dedicated punch port as the handshake response.
+        let peer = if round == 0 { destination(server) } else { destination(h.endpoint) }
+        let request = punch_request(h, secret, target, hp.id, 0, state, peer)?
         let requests: Vec<dht_rpc.Request> = []
         requests.push(move request)
         let pending: Vec<Incoming> = []
@@ -58,7 +63,8 @@ priv fn punch_initiate(
 priv fn punch_respond(
     socket: std.os.Fd, h: Negotiated, local_key: [u8; 32], local_id: u64,
     secret: [u8; 32], challenge: [u8; 32], relay: std.sys.SocketAddr,
-    mut last: std.bytes.Bytes, mut repeat: std.bytes.Bytes, deadline_ns: u64
+    mut last: std.bytes.Bytes, mut repeat: std.bytes.Bytes, deadline_ns: u64,
+    mut endpoint: std.sys.SocketAddr, allow: dht_rpc.Peer -> bool
 ) -> bool needs { std.sys.Random, std.sys.Net, std.sys.Clock }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
@@ -73,8 +79,14 @@ priv fn punch_respond(
         if !same_peer(from, h.relay) || !same_peer(req.to, h.observed) ||
             req.id.is_none() || req.command != PEER_HOLEPUNCH || !matches_target(req, target) { continue }
         let .Some(body) = req.value else { continue }
-        let .Some(boxed) = punch_envelope(body, 2, local_id, h.endpoint) else { continue }
-        let .Some(remote) = punch_open(secret, boxed, h.observed, h.endpoint) else { continue }
+        let .Some((boxed, peer)) = punch_source(body, 2, local_id) else { continue }
+        let .Some(candidate) = mapped_endpoint(peer) else { continue }
+        if peer.host != h.endpoint.host || !allow(peer) { continue }
+        // Only a firewalled peer's first authenticated control round
+        // may establish a dedicated port. The commit must use that port.
+        if (probed || h.payload.firewall != 0) && candidate != endpoint { continue }
+        let .Some(remote) = read_punch(secret, boxed, h.observed, peer, h.payload.firewall == 0)
+            else { continue }
         if remote.punching {
             if !probed || remote.round != 1 || remote.token.is_none() ||
                 !punch_echo(challenge, remote.echo) { continue }
@@ -83,7 +95,7 @@ priv fn punch_respond(
             round: remote.round, firewall: h.firewall, punching: remote.punching,
             token: .Some(challenge), echo: remote.token
         }
-        let response = punch_request(h, secret, target, 0, req.tid, state)?
+        let response = punch_request(h, secret, target, 0, req.tid, state, peer)?
         repeat.clear()
         if !dht_rpc.request_encode(mut repeat, response) { fail .InvalidEndpoint }
         let _ = std.sys.Net.send_to(socket, relay, repeat)?
@@ -91,6 +103,7 @@ priv fn punch_respond(
             if !dht_rpc.request_encode(mut last, req) { fail .InvalidEndpoint }
             return true
         }
+        endpoint = candidate
         probed = true
     }
     false
@@ -101,7 +114,7 @@ priv fn punch_respond(
 // while the responder is already probing. Repeat only an exact match.
 priv fn confirm_punch(
     socket: std.os.Fd, endpoint: std.sys.SocketAddr, relay: std.sys.SocketAddr,
-    last: [u8], repeat: [u8], deadline_ns: u64
+    last: [u8], repeat: [u8], js_initiator: Option<u32>, deadline_ns: u64
 ) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let start = std.sys.Clock.now()
     let sent: u64 = 0
@@ -110,7 +123,10 @@ priv fn confirm_punch(
     while std.sys.Clock.now() < deadline_ns {
         let elapsed = (std.sys.Clock.now() - start) / 1000000
         if elapsed >= PROBE_INTERVAL_MS * PROBE_ATTEMPTS { break }
-        if nat_due(elapsed, sent) {
+        // A stock JS initiator treats the first inbound byte as success
+        // and immediately replaces the puncher with UDX. Let it initiate
+        // the probe after it has consumed our encrypted commit reply.
+        if (js_initiator.is_none() || elapsed >= 150) && nat_due(elapsed, sent) {
             let _ = std.sys.Net.send_to(socket, endpoint, [0u8])?
             sent = elapsed / PROBE_INTERVAL_MS + 1
         }
@@ -120,6 +136,18 @@ priv fn confirm_punch(
                 if nat_probe(endpoint, info.addr, input) {
                     let _ = std.sys.Net.send_to(socket, endpoint, [0u8])?
                     return true
+                }
+                // If our NAT blocked the incoming probe, our first byte
+                // can still open the path. JS then sends UDX directly.
+                // Match both source and negotiated stream ID. UDX retries
+                // this unacknowledged packet after the socket handoff.
+                if js_initiator is .Some(id) {
+                    if sent > 0 && info.addr == endpoint {
+                        if libudx.packet_decode(input) is .Some(packet) {
+                            if packet.header.stream_id == id && packet.header.flags & libudx.DATA != 0 &&
+                                !packet.payload.is_empty() { return true }
+                        }
+                    }
                 }
                 if repeated < 3 && !last.is_empty() && relay == info.addr && input.view_of() == last {
                     let _ = std.sys.Net.send_to(socket, relay, repeat)?
@@ -151,11 +179,25 @@ pub fn coordinated_punch(
 ) -> bool needs { std.sys.Random, std.sys.Net, std.sys.Clock }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
+    coordinated_destination(socket, h, local_key, local_id, deadline_ns, { peer =>
+        same_peer(peer, h.endpoint)
+    })?.is_some()
+}
+
+/// Like coordinated_punch, with support for a dedicated same-host socket
+/// chosen by a firewalled HyperDHT initiator. Reapply the caller's policy
+/// before replying to a new port. Return only a confirmed mapping.
+pub fn coordinated_destination(
+    socket: std.os.Fd, h: Negotiated, local_key: [u8; 32], local_id: u64,
+    deadline_ns: u64, allow: dht_rpc.Peer -> bool
+) -> Option<std.sys.SocketAddr> needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
     if std.sys.Clock.now() >= deadline_ns || h.firewall == 0 || h.firewall > 2 ||
-        h.payload.firewall == 0 || h.payload.firewall > 2 { return false }
-    let .Some(endpoint) = mapped_endpoint(h.endpoint) else { return false }
-    let .Some(relay) = mapped_endpoint(h.relay) else { return false }
-    let .Some(secret) = h.noise.punch_key()? else { return false }
+        h.payload.firewall > 2 || !allow(h.endpoint) { return .None }
+    let .Some(endpoint) = mapped_endpoint(h.endpoint) else { return .None }
+    let .Some(relay) = mapped_endpoint(h.relay) else { return .None }
+    let .Some(secret) = h.noise.punch_key()? else { return .None }
     defer std.mem.volatile_zero(mut secret)
     let random = hypercore_crypto.random_bytes(32)?
     defer std.crypto.Wipe.wipe_in_place(mut random)
@@ -164,10 +206,12 @@ pub fn coordinated_punch(
     let last = std.bytes.Bytes.new()
     let repeat = std.bytes.Bytes.new()
     if h.initiator {
-        if !punch_initiate(socket, h, secret, token, deadline_ns)? { return false }
+        if !punch_initiate(socket, h, secret, token, deadline_ns, allow)? { return .None }
     } else {
         if !punch_respond(socket, h, local_key, local_id, secret, token, relay,
-            mut last, mut repeat, deadline_ns)? { return false }
+            mut last, mut repeat, deadline_ns, mut endpoint, allow)? { return .None }
     }
-    confirm_punch(socket, endpoint, relay, last, repeat, deadline_ns)?
+    let js: Option<u32> = if !h.initiator && h.payload.firewall == 0 { .Some(h.local_id) } else { .None }
+    if !confirm_punch(socket, endpoint, relay, last, repeat, js, deadline_ns)? { return .None }
+    .Some(endpoint)
 }

@@ -50,25 +50,37 @@ priv fn read_token(mut reader: std.bytes.Reader) -> Option<[u8; 32]> {
 priv fn punch_open(
     key: [u8; 32], packet: [u8], observed: dht_rpc.Peer, endpoint: dht_rpc.Peer
 ) -> Option<Punch> {
+    read_punch(key, packet, observed, endpoint, false)
+}
+
+// A firewalled HyperDHT 6.29.0 initiator sends its first encrypted probe
+// before sampling finishes. Only this round can omit the endpoint list.
+// A committed punch always requires the exact address and a token echo.
+priv fn read_punch(
+    key: [u8; 32], packet: [u8], observed: dht_rpc.Peer, endpoint: dht_rpc.Peer, initial: bool
+) -> Option<Punch> {
     if packet.len() < 44 || packet.len() > 1024 { return .None }
     let nonce: [u8; 24] = [0; 24]
     let _ = std.slice.copy_bytes(mut nonce, packet[..24])
     let .Some(plain) = hypercore_crypto.secretbox_open_easy(key, nonce, packet[24..]) else { return .None }
     let reader = std.bytes.Reader.new(plain)
     let .Some(flags) = compact_encoding.uint_decode(mut reader) else { return .None }
-    if flags >= 64 || flags & 1 != 0 || flags & 4 == 0 { return .None }
+    if flags >= 64 || flags & 1 != 0 { return .None }
     if compact_encoding.uint_decode(mut reader) != .Some(0) { return .None }
     let .Some(firewall) = compact_encoding.uint_decode(mut reader) else { return .None }
     let .Some(round) = compact_encoding.uint_decode(mut reader) else { return .None }
-    if (firewall != 1 && firewall != 2) || round > 0xfc { return .None }
-    let .Some(count) = compact_encoding.uint_decode(mut reader) else { return .None }
-    if count > 16 { return .None }
-    let found = false
-    for _ in 0..count {
-        let .Some(addr) = dht_rpc.peer_decode(mut reader) else { return .None }
-        if same_peer(addr, endpoint) { found = true }
-    }
-    if !found { return .None }
+    let sampling = initial && firewall == 0 && round == 0 && flags & 2 == 0
+    if (!sampling && firewall != 1 && firewall != 2) || round > 0xfc { return .None }
+    if flags & 4 != 0 {
+        let .Some(count) = compact_encoding.uint_decode(mut reader) else { return .None }
+        if count > 16 { return .None }
+        let found = false
+        for _ in 0..count {
+            let .Some(addr) = dht_rpc.peer_decode(mut reader) else { return .None }
+            if same_peer(addr, endpoint) { found = true }
+        }
+        if !found { return .None }
+    } else if !sampling { return .None }
     if flags & 8 != 0 {
         let .Some(remote) = dht_rpc.peer_decode(mut reader) else { return .None }
         if !same_peer(remote, observed) { return .None }
@@ -103,6 +115,12 @@ priv fn punch_body(mode: u64, id: u64, cipher: [u8], peer: dht_rpc.Peer) -> Opti
 priv fn punch_envelope(
     bytes: [u8], mode: u64, id: u64, peer: dht_rpc.Peer
 ) -> Option<Vec<u8>> {
+    let .Some((cipher, from)) = punch_source(bytes, mode, id) else { return .None }
+    if !same_peer(from, peer) { return .None }
+    .Some(move cipher)
+}
+
+priv fn punch_source(bytes: [u8], mode: u64, id: u64) -> Option<(Vec<u8>, dht_rpc.Peer)> {
     let reader = std.bytes.Reader.new(bytes)
     if compact_encoding.uint_decode(mut reader) != .Some(1) ||
         compact_encoding.uint_decode(mut reader) != .Some(mode) ||
@@ -111,8 +129,8 @@ priv fn punch_envelope(
     if value.len() > 1024 { return .None }
     let cipher = std.slice.to_vec(value)
     let .Some(from) = dht_rpc.peer_decode(mut reader) else { return .None }
-    if !same_peer(from, peer) || !reader.is_empty() { return .None }
-    .Some(move cipher)
+    if !reader.is_empty() { return .None }
+    .Some((move cipher, move from))
 }
 
 priv fn punch_echo(expected: [u8; 32], echo: Option<[u8; 32]>) -> bool {

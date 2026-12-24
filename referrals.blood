@@ -123,8 +123,15 @@ priv fn exchange_batch(
     move replies
 }
 
+priv fn tried_route(excluded: [dht_rpc.Peer], route: dht_rpc.Peer) -> bool {
+    for old in excluded {
+        if same_peer(old, route) { return true }
+    }
+    false
+}
+
 priv fn walk(
-    socket: std.os.Fd, seeds: [dht_rpc.Peer], key: [u8; 32], find: bool,
+    socket: std.os.Fd, seeds: [dht_rpc.Peer], key: [u8; 32], find: bool, excluded: [dht_rpc.Peer],
     mut pending: Vec<Incoming>, deadline_ns: u64, allow: dht_rpc.Peer -> bool
 ) -> Vec<Verified> needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { DirectError, std.sys.IoError, std.os.Errno }
@@ -136,7 +143,7 @@ priv fn walk(
         offer_candidate(mut list, peer, target, true, allow)
     }
     if list.is_empty() { fail .InvalidEndpoint }
-    let stop_on: Option<[u8; 32]> = if find { .Some(key) } else { .None }
+    let stop_on: Option<[u8; 32]> = if find && excluded.is_empty() { .Some(key) } else { .None }
     let verified: Vec<Verified> = []
     let queries: u64 = 0
     while queries < WALK_QUERIES && std.sys.Clock.now() < deadline_ns {
@@ -150,7 +157,7 @@ priv fn walk(
         if batch.is_empty() { break }
         let replies = exchange_batch(socket, move batch, mut pending, stop_on, deadline_ns)?
         for reply in move replies {
-            if find && peer_matches(reply.reply, key) {
+            if find && !tried_route(excluded, reply.from) && peer_matches(reply.reply, key) {
                 verified.push(move reply)
                 return move verified
             }

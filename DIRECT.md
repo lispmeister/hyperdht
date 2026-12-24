@@ -138,10 +138,13 @@ covering the configured seeds, their referrals and the remote peer.
    deadline_ns, allow)`. Discovery sends ephemeral FIND_PEER requests in
    parallel batches, verifies source, TID and node ID, and follows filtered
    referrals in XOR distance order. The walk bounds its queue at 128
-   candidates, 48 requests and eight outstanding calls. The responder key
-   must match the pinned public key.
+   candidates, 48 requests and eight outstanding calls per walk. If a
+   forwarding node holds a stale record, an unanswered handshake restarts
+   discovery while retaining that node for referrals. Try at most three
+   distinct forwarding nodes under one overall deadline. An authenticated
+   rejection stops the operation. The responder must match the pinned key.
 4. Both sides return a linear `Negotiated` with the authenticated remote
-   endpoint, the local observation, the relay and the peer's Noise payload.
+   key, the observed endpoints, the relay and the peer's Noise payload.
    The caller still owns the socket. For stable mappings advertise firewall
    2 and have the responder set `payload.holepunch` to an ID with empty
    relays. Accept fills in the current registered relays. Call

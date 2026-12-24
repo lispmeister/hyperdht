@@ -142,7 +142,7 @@ pub fn Registry.refresh(
     let start: Vec<dht_rpc.Peer> = []
     for peer in reg.seeds { remember(mut start, peer) }
     for relay in reg.relays { remember(mut start, as_peer(relay.relay_address)) }
-    let found = walk(socket, start, reg.key, false, mut reg.pending, midway(deadline_ns), allow)?
+    let found = walk(socket, start, reg.key, false, [], mut reg.pending, midway(deadline_ns), allow)?
     let requests: Vec<dht_rpc.Request> = []
     for item in move found {
         if requests.len() == ROUTE_COPIES { break }

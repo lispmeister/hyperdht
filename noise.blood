@@ -24,7 +24,9 @@ pub fn Noise.send(mut s: Noise, payload: NoisePayload) -> Option<std.bytes.Bytes
     if s.rejected { return .None }
     let bytes = std.bytes.Bytes.new()
     if !noise_payload_encode(mut bytes, payload) { return .None }
-    s.ik.write(bytes)
+    let plain = std.bytes.Bytes.into_vec(move bytes)
+    defer std.crypto.Wipe.wipe_in_place(mut plain)
+    s.ik.write(plain)
 }
 
 /// Only a fully consumed v1 payload may advance the session. The caller must
@@ -33,7 +35,9 @@ pub fn Noise.recv(mut s: Noise, message: [u8]) -> Option<NoisePayload> {
     if s.rejected { return .None }
     s.rejected = true
     let .Some(bytes) = s.ik.read(message) else { return .None }
-    let reader = std.bytes.Reader.new(bytes)
+    let plain = std.bytes.Bytes.into_vec(move bytes)
+    defer std.crypto.Wipe.wipe_in_place(mut plain)
+    let reader = std.bytes.Reader.new(plain)
     let .Some(value) = noise_payload_decode(mut reader) else { return .None }
     if value.version != 1 || !reader.is_empty() { return .None }
     s.rejected = false

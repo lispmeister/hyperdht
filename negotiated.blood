@@ -1,7 +1,8 @@
 namespace hyperdht
 
-/// An authenticated remote offer and an unsplit IK session. The caller
-/// still owns the original bound UDP descriptor. Choose a route, then
+/// An authenticated remote offer and an unsplit IK session. For UNKNOWN
+/// peers the observed port remains provisional until coordinated_destination
+/// confirms the mapping. The caller owns the UDP socket. Choose a route, then
 /// consume this with negotiated_open or release with negotiated_wipe.
 pub linear struct Negotiated {
     pub noise: Noise
@@ -18,7 +19,14 @@ pub linear struct Negotiated {
     priv early: Vec<EarlyPacket>
 }
 
+priv fn wipe_relay_token(mut payload: NoisePayload) {
+    if payload.relay_through.take() is .Some(relay) {
+        std.crypto.Wipe.wipe_in_place(mut relay.token)
+    }
+}
+
 pub fn negotiated_wipe(move h: Negotiated) {
+    wipe_relay_token(mut h.payload)
     let Negotiated { noise, .. } = move h
     Noise.wipe(move noise)
 }
@@ -32,27 +40,57 @@ priv fn routed_offer(mut payload: NoisePayload, observed: dht_rpc.Peer, local_id
 }
 
 /// Keep the same nonblocking IPv4 socket from FIND_PEER through Noise and
-/// route selection. The authenticated offer must advertise the endpoint
-/// observed by the chosen rendezvous node. Filter all UDP destinations.
+/// route selection. The authenticated offer must advertise the observed
+/// endpoint or an UNKNOWN peer's registration on the selected relay.
 pub fn negotiate(
     socket: std.os.Fd, seed: [u8; 32], remote: [u8; 32], bootstrap: [dht_rpc.Peer],
     move payload: NoisePayload, deadline_ns: u64, allow: dht_rpc.Peer -> bool
 ) -> Negotiated needs { std.sys.Random, std.sys.Net, std.sys.Clock }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
+    defer wipe_relay_token(mut payload)
     check_budget(deadline_ns)?
     std.sys.Net.set_nonblocking(socket, true)?
-    let pending: Vec<Incoming> = []
-    let replies = walk(socket, bootstrap, remote, true, mut pending, deadline_ns, allow)?
-    check_budget(deadline_ns)?
-    let .Ok(route) = try replies.pop() else { fail .Rejected }
+    // A verified node can still hold an old registration. Retry only
+    // unanswered handshakes, never authenticated rejections. An inactive
+    // forwarding node may still supply a useful closer-node referral.
+    let excluded: Vec<dht_rpc.Peer> = []
+    while excluded.len() < ROUTE_COPIES {
+        let pending: Vec<Incoming> = []
+        let replies = walk(socket, bootstrap, remote, true, excluded, mut pending, deadline_ns, allow)?
+        check_budget(deadline_ns)?
+        let .Ok(route) = try replies.pop() else {
+            if excluded.is_empty() { fail .Rejected }
+            fail .TimedOut
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { fail .TimedOut }
+        let until = now + std.num.min(deadline_ns - now, 1400000000)
+        remember(mut excluded, route.from)
+        let result = negotiate_route(socket, seed, remote, move route, mut payload, until, allow) catch {
+            DirectError.TimedOut => continue,
+            _ => ?
+        }
+        return move result
+    }
+    fail .TimedOut
+}
+
+priv fn negotiate_route(
+    socket: std.os.Fd, seed: [u8; 32], remote: [u8; 32], move route: Verified,
+    mut payload: NoisePayload, deadline_ns: u64, allow: dht_rpc.Peer -> bool
+) -> Negotiated needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
     let .Ok(ip) = try std.sys.Ipv4Addr.parse(route.from.host) else { fail .InvalidEndpoint }
     let rendezvous = std.sys.SocketAddr.v4(ip, route.from.port)
     let session = Noise.start(seed, .Some(remote))?
     errdefer Noise.wipe(move session)
     let local_id = std.bytes.load_u32_le(hypercore_crypto.random_bytes(4)?, 0)
+    let count = payload.addresses4.len()
     routed_offer(mut payload, route.reply.to, local_id)
     let .Some(flight) = session.send(payload) else { fail .Rejected }
+    if payload.addresses4.len() > count { let _ = payload.addresses4.try_remove(count) }
     let tid = random_tid()?
     let request = direct_request(route.from, remote, tid, flight)?
     let early: Vec<EarlyPacket> = []
@@ -60,8 +98,18 @@ pub fn negotiate(
     let .Some(server) = move response.server else { fail .Rejected }
     if !allow(server) { fail .Rejected }
     let .Some(reply) = session.recv(response.noise) else { fail .Rejected }
+    errdefer wipe_relay_token(mut reply)
     let .Some(key) = session.peer() else { fail .Rejected }
-    if !std.crypto.ct_eq_fixed(remote, key) || !offered_endpoint(reply, server) { fail .Rejected }
+    if !std.crypto.ct_eq_fixed(remote, key) { fail .Rejected }
+    if !offered_endpoint(reply, server) {
+        // Stock firewalled JS responders return a fresh punch socket.
+        // Match the authenticated registration on the selected relay.
+        // The encrypted probe must subsequently confirm the new endpoint.
+        if reply.firewall != 0 { fail .Rejected }
+        let .Some(hp) = reply.holepunch else { fail .Rejected }
+        let .Some(registered) = observed_on(hp.relays, route.from) else { fail .Rejected }
+        if registered.host != server.host || registered.port == 0 || !allow(registered) { fail .Rejected }
+    }
     let .Some(udx) = direct_features(reply) else { fail .Rejected }
     Negotiated {
         noise: move session, initiator: true, local_id, remote_id: udx.id.to_u32(), remote_key: key,
@@ -77,6 +125,7 @@ pub fn negotiated_open(
 ) -> DirectClient needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
+    wipe_relay_token(mut h.payload)
     let Negotiated { noise, initiator, local_id, remote_id, remote_key, udx, early, .. } = move h
     defer Noise.wipe(move noise)
     let accepted = {
@@ -103,6 +152,7 @@ pub fn Registry.accept(
 ) -> Negotiated needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
+    defer wipe_relay_token(mut payload)
     check_registry(reg, seed, deadline_ns)?
     std.sys.Net.set_nonblocking(socket, true)?
     let target = hypercore_crypto.hash(reg.key)?
@@ -130,9 +180,17 @@ pub fn Registry.accept(
         let session = Noise.start(seed, .None)?
         errdefer Noise.wipe(move session)
         let .Some(remote) = session.recv(offer.noise) else { Noise.wipe(move session); continue }
-        let .Some(key) = session.peer() else { Noise.wipe(move session); continue }
-        let .Some(udx) = direct_features(remote) else { Noise.wipe(move session); continue }
-        if !offered_endpoint(remote, offer.peer) { Noise.wipe(move session); continue }
+        errdefer wipe_relay_token(mut remote)
+        let .Some(key) = session.peer() else { wipe_relay_token(mut remote); Noise.wipe(move session); continue }
+        let .Some(udx) = direct_features(remote) else { wipe_relay_token(mut remote); Noise.wipe(move session); continue }
+        // An UNKNOWN initiator may not yet know its NAT mapping. Its
+        // dedicated punch socket is authorized by the encrypted commit.
+        let sampling = remote.firewall == 0 && payload.holepunch.is_some()
+        if !sampling && !offered_endpoint(remote, offer.peer) {
+            wipe_relay_token(mut remote)
+            Noise.wipe(move session)
+            continue
+        }
         let allowed = authorize(key)
         let local_id = std.bytes.load_u32_le(hypercore_crypto.random_bytes(4)?, 0)
         if allowed {
@@ -150,6 +208,7 @@ pub fn Registry.accept(
                 }
             }
         } else {
+            wipe_relay_token(mut payload)
             payload = NoisePayload.new(1, 0)
         }
         let .Some(message) = session.send(payload) else { fail .Rejected }
