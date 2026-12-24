@@ -158,7 +158,10 @@ covering the configured seeds, their referrals and the remote peer.
    2 and have the responder set `payload.holepunch` to an ID with empty
    relays. Accept fills in the current registered relays. Call
    `coordinated_punch(socket, h, local_public_key, local_id, deadline_ns)`
-   on both ends. The ID is ignored on the initiator. Two secretbox rounds
+   on both ends. The ID is ignored on the initiator. While waiting for the
+   first authenticated probe, the receiver can repeat its encrypted handshake
+   reply twice within one second. The relay, transaction, target, observed
+   endpoints and forwarded Noise offer must all match. Two secretbox rounds
    through the chosen relay verify token echoes before either peer issues
    a one-byte UDP probe. Only the authenticated endpoint is probed, at
    most ten times. Unknown and random mappings return false. A failed

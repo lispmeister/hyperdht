@@ -71,14 +71,26 @@ priv fn punch_respond(
     let target = hypercore_crypto.hash(local_key)?
     let calls = dht_rpc.Calls.new()
     let probed = false
+    let repeated: u64 = 0
     while std.sys.Clock.now() < deadline_ns {
         let .Some(.Request(from, req)) = calls.poll(socket, now_ms())? else {
             std.sys.Clock.sleep(std.time.millis(1))
             continue
         }
         if !same_peer(from, h.relay) || !same_peer(req.to, h.observed) ||
-            req.id.is_none() || req.command != PEER_HOLEPUNCH || !matches_target(req, target) { continue }
+            req.id.is_none() || !matches_target(req, target) { continue }
         let .Some(body) = req.value else { continue }
+        // direct_wait retries twice before any punch can begin. Never
+        // restart Noise or extend the deadline for a duplicate flight.
+        if req.command == 0 && !probed && repeated < 2 {
+            let .Some(reply) = h.handoff else { continue }
+            if req.tid == reply.tid && now_ms() < reply.until_ms && body == reply.body {
+                let _ = std.sys.Net.send_to(socket, relay, reply.wire)?
+                repeated += 1
+            }
+            continue
+        }
+        if req.command != PEER_HOLEPUNCH { continue }
         let .Some((boxed, peer)) = punch_source(body, 2, local_id) else { continue }
         let .Some(candidate) = mapped_endpoint(peer) else { continue }
         if peer.host != h.endpoint.host || !allow(peer) { continue }

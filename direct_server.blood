@@ -130,7 +130,7 @@ priv fn accept_turn(
         let .Some(message) = session.send(response) else { fail .Rejected }
         check_budget(deadline_ns)?
         let response: Option<std.bytes.Bytes> = if via is .Some(route) {
-            forward_reply(listener.socket, info.addr, req.tid, route, offer.peer, target, message)?
+            let _ = forward_reply(listener.socket, info.addr, req.tid, route, offer.peer, target, message)?
             .None
         } else {
             let encoded = direct_handshake_encode(true, message)

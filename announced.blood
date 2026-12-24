@@ -116,7 +116,7 @@ priv fn forwarded_request(data: [u8]) -> Option<Forwarded> {
 priv fn forward_reply(
     socket: std.os.Fd, addr: std.sys.SocketAddr, tid: u16, route: Forwarder,
     client: dht_rpc.Peer, target: [u8; 32], noise: [u8]
-) needs { std.sys.Net } fails { DirectError, std.sys.IoError } {
+) -> std.bytes.Bytes needs { std.sys.Net } fails { DirectError, std.sys.IoError } {
     let body = std.bytes.Bytes.new()
     compact_encoding.uint_encode(mut body, 1)
     compact_encoding.uint_encode(mut body, 1)
@@ -128,4 +128,5 @@ priv fn forward_reply(
     let wire = std.bytes.Bytes.new()
     if !dht_rpc.request_encode(mut wire, request) { fail .InvalidEndpoint }
     let _ = std.sys.Net.send_to(socket, addr, wire)?
+    move wire
 }

@@ -1,5 +1,14 @@
 namespace hyperdht
 
+// Retain the encrypted reply only on the accepted session. The forwarded
+// request body binds both the initiator's Noise flight and its mapping.
+priv struct RoutedReply {
+    tid: u16
+    body: Vec<u8>
+    wire: std.bytes.Bytes
+    until_ms: u64
+}
+
 /// An authenticated remote offer and an unsplit IK session. For UNKNOWN
 /// peers the observed port remains provisional until coordinated_destination
 /// confirms the mapping. The caller owns the UDP socket. Choose a route, then
@@ -17,6 +26,7 @@ pub linear struct Negotiated {
     priv firewall: u64
     priv udx: UdxInfo
     priv early: Vec<EarlyPacket>
+    priv handoff: Option<RoutedReply> = .None
 }
 
 priv fn wipe_relay_token(mut payload: NoisePayload) {
@@ -175,7 +185,7 @@ pub fn Registry.accept(
         let .Some(local) = observed_on(reg.relays, item.from) else { continue }
         if !same_peer(item.request.to, local) { continue }
         let .Ok(ip) = try std.sys.Ipv4Addr.parse(item.from.host) else { continue }
-        let .Some(body) = item.request.value else { continue }
+        let .Some(body) = move item.request.value else { continue }
         let .Some(offer) = forwarded_request(body) else { continue }
         if !allow(offer.peer) { continue }
         let session = Noise.start(seed, .None)?
@@ -216,12 +226,14 @@ pub fn Registry.accept(
         let route = Forwarder { local: destination(local), bootstrap: destination(item.from), public_key: reg.key }
         check_budget(deadline_ns)?
         let addr = std.sys.SocketAddr.v4(ip, item.from.port)
-        forward_reply(socket, addr, item.request.tid, route, offer.peer, target, message)?
+        let tid = item.request.tid
+        let wire = forward_reply(socket, addr, tid, route, offer.peer, target, message)?
         if !allowed { fail .Rejected }
+        let reply = RoutedReply { tid, body: move body, wire: move wire, until_ms: now_ms() + 1000 }
         return Negotiated {
             noise: move session, initiator: false, local_id, remote_id: udx.id.to_u32(), remote_key: key,
             endpoint: move offer.peer, observed: move local, relay: move item.from,
-            payload: move remote, firewall: payload.firewall, udx, early: []
+            payload: move remote, firewall: payload.firewall, udx, early: [], handoff: .Some(move reply)
         }
     }
 }
