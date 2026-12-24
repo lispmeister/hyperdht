@@ -1,0 +1,7 @@
+Package {
+    name: "hyperdht"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "compact_encoding", source: .Path { path: "../compact-encoding" } }
+    ]
+}

@@ -1,0 +1,265 @@
+namespace hyperdht
+
+@derive(std.Json)
+pub struct Address {
+    pub host: str
+    pub port: u16
+}
+
+@derive(std.Json)
+pub struct RelayInfo {
+    pub relay_address: Address
+    pub peer_address: Address
+}
+
+@derive(std.Json)
+pub struct HolepunchInfo {
+    pub id: u64
+    pub relays: Vec<RelayInfo>
+}
+
+@derive(Copy, std.Json)
+pub struct UdxInfo {
+    pub version: u64
+    pub reusable_socket: bool
+    pub id: u64
+    pub seq: u64
+}
+
+@derive(Copy, std.Json)
+pub struct SecretStreamInfo {
+    pub version: u64
+}
+
+@derive(std.Json)
+pub struct RelayThroughInfo {
+    pub version: u64
+    pub public_key: Vec<u8>
+    pub token: Vec<u8>
+}
+
+@derive(std.Json)
+pub struct NoisePayload {
+    pub version: u64
+    pub error: u64
+    pub firewall: u64
+    pub holepunch: Option<HolepunchInfo>
+    pub addresses4: Vec<Address>
+    pub addresses6: Vec<Address>
+    pub udx: Option<UdxInfo>
+    pub secret_stream: Option<SecretStreamInfo>
+    pub relay_through: Option<RelayThroughInfo>
+    pub relay_addresses: Option<Vec<Address>>
+}
+
+pub fn NoisePayload.new(error: u64, firewall: u64) -> NoisePayload {
+    NoisePayload {
+        version: 1,
+        error, firewall,
+        holepunch: .None,
+        addresses4: [],
+        addresses6: [],
+        udx: .None,
+        secret_stream: .None,
+        relay_through: .None,
+        relay_addresses: .None
+    }
+}
+
+priv fn payload_flags(value: NoisePayload) -> u64 {
+    let flags: u64 = 0
+    if value.holepunch.is_some() { flags |= 1 }
+    if !value.addresses4.is_empty() { flags |= 2 }
+    if !value.addresses6.is_empty() { flags |= 4 }
+    if value.udx.is_some() { flags |= 8 }
+    if value.secret_stream.is_some() { flags |= 16 }
+    if value.relay_through.is_some() { flags |= 32 }
+    // An empty relayAddresses list is present on the wire, unlike addresses4/6.
+    if value.relay_addresses.is_some() { flags |= 64 }
+    flags
+}
+
+priv fn list_size(count: u64, width: u64) -> u64 {
+    compact_encoding.uint_size(count) + count * width
+}
+
+/// Number of bytes for the v1 encoding. All advertised versions are written
+/// as 1, just as in HyperDHT 6.29.0. Decoding preserves received versions.
+pub fn noise_payload_size(value: NoisePayload) -> u64 {
+    let size: u64 = 4
+    match value.holepunch {
+        .Some(hp) => size += compact_encoding.uint_size(hp.id) + list_size(hp.relays.len(), 12),
+        .None => {}
+    }
+    if !value.addresses4.is_empty() { size += list_size(value.addresses4.len(), 6) }
+    if !value.addresses6.is_empty() { size += list_size(value.addresses6.len(), 18) }
+    match value.udx {
+        .Some(udx) => size += 2 + compact_encoding.uint_size(udx.id) + compact_encoding.uint_size(udx.seq),
+        .None => {}
+    }
+    if value.secret_stream.is_some() { size += 1 }
+    if value.relay_through.is_some() { size += 66 }
+    match value.relay_addresses {
+        .Some(list) => size += list_size(list.len(), 6),
+        .None => {}
+    }
+    size
+}
+
+priv fn write_ipv4(mut out: std.bytes.Bytes, address: Address) -> bool {
+    compact_encoding.ipv4_address_encode(mut out, address.host, address.port)
+}
+
+priv fn write_addresses(mut out: std.bytes.Bytes, list: [Address], ipv6: bool) -> bool {
+    if list.len() > 0x100000 { return false }
+    compact_encoding.uint_encode(mut out, list.len())
+    for address in list {
+        if ipv6 {
+            if !compact_encoding.ipv6_address_encode(mut out, address.host, address.port) { return false }
+        } else if !write_ipv4(mut out, address) {
+            return false
+        }
+    }
+    true
+}
+
+priv const MAX_SAFE: u64 = 9_007_199_254_740_991
+
+priv fn write_payload(mut out: std.bytes.Bytes, value: NoisePayload) -> bool {
+    // The JS preencoder reserves just one byte each for error and firewall.
+    if value.error > 0xfc || value.firewall > 0xfc { return false }
+    compact_encoding.uint_encode(mut out, 1)
+    compact_encoding.uint_encode(mut out, payload_flags(value))
+    compact_encoding.uint_encode(mut out, value.error)
+    compact_encoding.uint_encode(mut out, value.firewall)
+    match value.holepunch {
+        .Some(hp) => {
+            if hp.id > MAX_SAFE || hp.relays.len() > 0x100000 { return false }
+            compact_encoding.uint_encode(mut out, hp.id)
+            compact_encoding.uint_encode(mut out, hp.relays.len())
+            for relay in hp.relays {
+                if !write_ipv4(mut out, relay.relay_address) { return false }
+                if !write_ipv4(mut out, relay.peer_address) { return false }
+            }
+        },
+        .None => {}
+    }
+    if !value.addresses4.is_empty() && !write_addresses(mut out, value.addresses4, false) { return false }
+    if !value.addresses6.is_empty() && !write_addresses(mut out, value.addresses6, true) { return false }
+    match value.udx {
+        .Some(udx) => {
+            if udx.id > MAX_SAFE || udx.seq > MAX_SAFE { return false }
+            compact_encoding.uint_encode(mut out, 1)
+            compact_encoding.uint_encode(mut out, if udx.reusable_socket { 1 } else { 0 })
+            compact_encoding.uint_encode(mut out, udx.id)
+            compact_encoding.uint_encode(mut out, udx.seq)
+        },
+        .None => {}
+    }
+    if value.secret_stream.is_some() { compact_encoding.uint_encode(mut out, 1) }
+    match value.relay_through {
+        .Some(relay) => {
+            compact_encoding.uint_encode(mut out, 1)
+            compact_encoding.uint_encode(mut out, 0)
+            if !compact_encoding.fixed32_encode(mut out, relay.public_key) { return false }
+            if !compact_encoding.fixed32_encode(mut out, relay.token) { return false }
+        },
+        .None => {}
+    }
+    match value.relay_addresses {
+        .Some(list) => write_addresses(mut out, list, false),
+        .None => true
+    }
+}
+
+/// Append one complete v1 payload. Invalid addresses, fixed field widths and
+/// values outside Node's supported ranges leave the output unchanged.
+pub fn noise_payload_encode(mut out: std.bytes.Bytes, value: NoisePayload) -> bool {
+    let start = out.len()
+    if write_payload(mut out, value) { return true }
+    out.truncate(start)
+    false
+}
+
+priv fn read_uint(mut reader: std.bytes.Reader) -> Option<u64> {
+    let .Some(n) = compact_encoding.uint_decode(mut reader) else { return .None }
+    if n > MAX_SAFE { return .None }
+    .Some(n)
+}
+
+priv fn address(move decoded: compact_encoding.Address) -> Address {
+    Address { host: move decoded.host, port: decoded.port }
+}
+
+priv fn read_ipv4(source: std.bytes.Reader) -> (Option<Address>, u64) {
+    let reader = source
+    let value = compact_encoding.ipv4_address_decode(mut reader).map(address)
+    (move value, reader.pos())
+}
+
+priv fn read_ipv6(source: std.bytes.Reader) -> (Option<Address>, u64) {
+    let reader = source
+    let value = compact_encoding.ipv6_address_decode(mut reader).map(address)
+    (move value, reader.pos())
+}
+
+priv fn read_relay(source: std.bytes.Reader) -> (Option<RelayInfo>, u64) {
+    let reader = source
+    let .Some(relay) = compact_encoding.ipv4_address_decode(mut reader) else { return (.None, reader.pos()) }
+    let .Some(peer) = compact_encoding.ipv4_address_decode(mut reader) else { return (.None, reader.pos()) }
+    let value = RelayInfo { relay_address: address(move relay), peer_address: address(move peer) }
+    (.Some(move value), reader.pos())
+}
+
+/// Decode one payload, leaving trailing bytes for the caller. Unknown outer
+/// versions consume only the version word, so the caller can negotiate.
+pub fn noise_payload_decode(mut reader: std.bytes.Reader) -> Option<NoisePayload> {
+    let .Some(version) = read_uint(mut reader) else { return .None }
+    let value = NoisePayload.new(0, 0)
+    value.version = version
+    if version != 1 { return .Some(move value) }
+    let .Some(flags) = read_uint(mut reader) else { return .None }
+    let .Some(error) = read_uint(mut reader) else { return .None }
+    let .Some(firewall) = read_uint(mut reader) else { return .None }
+    value.error = error
+    value.firewall = firewall
+    if flags & 1 != 0 {
+        let .Some(id) = read_uint(mut reader) else { return .None }
+        let .Some(relays) = compact_encoding.array_decode(mut reader, read_relay) else { return .None }
+        value.holepunch = .Some(HolepunchInfo { id, relays: move relays })
+    }
+    if flags & 2 != 0 {
+        let .Some(list) = compact_encoding.array_decode(mut reader, read_ipv4) else { return .None }
+        value.addresses4 = move list
+    }
+    if flags & 4 != 0 {
+        let .Some(list) = compact_encoding.array_decode(mut reader, read_ipv6) else { return .None }
+        value.addresses6 = move list
+    }
+    if flags & 8 != 0 {
+        let .Some(v) = read_uint(mut reader) else { return .None }
+        let .Some(features) = read_uint(mut reader) else { return .None }
+        let .Some(id) = read_uint(mut reader) else { return .None }
+        let .Some(seq) = read_uint(mut reader) else { return .None }
+        value.udx = .Some(UdxInfo { version: v, reusable_socket: features & 1 != 0, id, seq })
+    }
+    if flags & 16 != 0 {
+        let .Some(v) = read_uint(mut reader) else { return .None }
+        value.secret_stream = .Some(SecretStreamInfo { version: v })
+    }
+    if flags & 32 != 0 {
+        let .Some(v) = read_uint(mut reader) else { return .None }
+        let .Some(_) = read_uint(mut reader) else { return .None }
+        let .Some(key) = compact_encoding.fixed32_decode(mut reader) else { return .None }
+        let public_key = std.slice.to_vec(key)
+        let .Some(token) = compact_encoding.fixed32_decode(mut reader) else { return .None }
+        value.relay_through = .Some(RelayThroughInfo {
+            version: v, public_key: move public_key, token: std.slice.to_vec(token)
+        })
+    }
+    if flags & 64 != 0 {
+        let .Some(list) = compact_encoding.array_decode(mut reader, read_ipv4) else { return .None }
+        value.relay_addresses = .Some(move list)
+    }
+    .Some(move value)
+}

@@ -1,0 +1,95 @@
+namespace hyperdht
+
+test "noise payload: empty v1, present empty relay list and nonzero cursor" {
+    let payload = NoisePayload.new(0, 0)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xff)
+    assert noise_payload_size(payload) == 4
+    assert noise_payload_encode(mut out, payload)
+    payload.relay_addresses = .Some([])
+    assert noise_payload_size(payload) == 5
+    assert noise_payload_encode(mut out, payload)
+    assert std.enc.hex_str(out) == "ff010000000140000000"
+    let reader = std.bytes.Reader.new(out)
+    assert reader.seek(1).is_some()
+    let .Some(first) = noise_payload_decode(mut reader) else { assert false; return }
+    assert reader.pos() == 5
+    assert first.version == 1 && first.error == 0 && first.firewall == 0
+    assert first.relay_addresses.is_none()
+    let .Some(second) = noise_payload_decode(mut reader) else { assert false; return }
+    let .Some(list) = second.relay_addresses else { assert false; return }
+    assert list.is_empty()
+    assert reader.is_empty()
+}
+
+priv fn full_payload() -> NoisePayload {
+    let value = NoisePayload.new(0, 2)
+    value.holepunch = .Some(HolepunchInfo {
+        id: 10, relays: [RelayInfo {
+            peer_address: Address { host: "1.2.3.4", port: 1425 },
+            relay_address: Address { host: "4.56.2.1", port: 4244 }
+        }]
+    })
+    value.addresses4.push(Address { host: "127.0.0.1", port: 10240 })
+    value.addresses6.push(Address { host: "0:0:0:0:0:0:0:1", port: 42420 })
+    value.udx = .Some(UdxInfo { version: 1, reusable_socket: true, id: 253, seq: 4294967296 })
+    value.secret_stream = .Some(SecretStreamInfo { version: 1 })
+    value.relay_through = .Some(RelayThroughInfo {
+        version: 1, public_key: std.slice.to_vec([0xabu8; 32]), token: std.slice.to_vec([0xcdu8; 32])
+    })
+    value.relay_addresses = .Some([])
+    move value
+}
+
+test "noise payload: HyperDHT 6.29.0 wire bytes, all seven flags" {
+    let payload = full_payload()
+    let out = std.bytes.Bytes.new()
+    assert noise_payload_encode(mut out, payload)
+    assert out.len() == noise_payload_size(payload)
+    // c.encode(m.noisePayload, payload) using lib/messages.js.
+    assert std.enc.hex_str(out) == "017f00020a01043802019410010203049105017f00000100280100000000000000000000000000000001b4a50101fdfd00ff0000000001000000010100ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd00"
+    let reader = std.bytes.Reader.new(out)
+    let .Some(decoded) = noise_payload_decode(mut reader) else { assert false; return }
+    assert std.json.encode(decoded) == std.json.encode(payload)
+    assert reader.is_empty()
+    for i in 0..out.len() {
+        let short = std.bytes.Reader.new(out.view_of()[..i])
+        assert noise_payload_decode(mut short).is_none()
+        assert short.pos() <= i
+    }
+}
+
+test "noise payload: unknown versions, extensions and UDX feature bits" {
+    let newer = std.bytes.Reader.new([0xfdu8, 1, 1, 2, 3])
+    let .Some(value) = noise_payload_decode(mut newer) else { assert false; return }
+    assert value.version == 257 && newer.pos() == 3
+    assert value.error == 0 && value.firewall == 0 && value.udx.is_none()
+    let reader = std.bytes.Reader.new([1u8, 0x98, 3, 1, 7, 0xfe, 2, 0, 0, 0, 8, 9, 4, 99])
+    let .Some(next) = noise_payload_decode(mut reader) else { assert false; return }
+    let .Some(udx) = next.udx else { assert false; return }
+    assert udx.version == 7 && !udx.reusable_socket
+    assert udx.id == 8 && udx.seq == 9
+    let .Some(stream) = next.secret_stream else { assert false; return }
+    assert stream.version == 4 && reader.remaining() == 1
+}
+
+test "noise payload: malformed fields and array count limits" {
+    let list = std.bytes.Reader.new([1u8, 2, 0, 0, 0xfe, 1, 0, 0x10, 0])
+    assert noise_payload_decode(mut list).is_none()
+    assert list.pos() == 9
+    let unsafe_id = std.bytes.Reader.new([1u8, 1, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0x20, 0, 0])
+    assert noise_payload_decode(mut unsafe_id).is_none()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(99)
+    let value = NoisePayload.new(253, 0)
+    assert !noise_payload_encode(mut out, value)
+    value.error = 0
+    value.relay_through = .Some(RelayThroughInfo {
+        version: 1, public_key: std.slice.to_vec([0u8; 32]), token: []
+    })
+    assert !noise_payload_encode(mut out, value)
+    value.relay_through = .None
+    value.addresses4.push(Address { host: "::1", port: 0 })
+    assert !noise_payload_encode(mut out, value)
+    assert std.enc.hex_str(out) == "63"
+}
