@@ -272,6 +272,10 @@ priv fn direct_state(
 
 pub fn direct_eof(c: DirectClient) -> bool { c.read_done }
 
+/// Current transport space for ciphertext, excluding unacknowledged
+/// bytes. An increase during a pump signals forward write progress.
+pub fn direct_writable(c: DirectClient) -> u64 { libudx.stream_writable(c.raw) }
+
 /// One authenticated message. Retry later on backpressure.
 pub fn direct_write(mut c: DirectClient, message: [u8]) -> bool {
     if message.len() > hyperswarm_secret_stream.MAX_MESSAGE { return false }
