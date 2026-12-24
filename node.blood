@@ -1,0 +1,195 @@
+namespace hyperdht
+
+/// An IPv4 peer with a bounded routing table, expiring signed records and
+/// a nonblocking UDP socket. The caller chooses all bootstrap addresses.
+pub linear struct Node {
+    priv socket: dht_rpc.Socket
+    priv table: dht_rpc.Routing
+    priv cache: PeerCache
+    priv current: [u8; 32]
+    priv previous: [u8; 32]
+    priv rotated: u64
+    priv tid: u16
+    priv deadline_ns: u64
+    pub port: u16
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+pub fn Node.bind(local: dht_rpc.Peer) -> Node
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno }
+{
+    let socket = dht_rpc.Socket.bind(local)?
+    errdefer dht_rpc.Socket.close(move socket)
+    let port = socket.port()?
+    let address = dht_rpc.Peer { host: local.host.clone(), port }
+    let .Some(id) = dht_rpc.peer_id(address) else { fail std.sys.io(.Invalid, local.host) }
+    let bytes = hypercore_crypto.random_bytes(66)?
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    let current: [u8; 32] = [0; 32]
+    let previous: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut current)
+    defer std.mem.volatile_zero(mut previous)
+    let _ = std.slice.copy_bytes(mut current, bytes[..32])
+    let _ = std.slice.copy_bytes(mut previous, bytes[32..64])
+    Node {
+        socket: move socket, table: dht_rpc.Routing.new(id), cache: PeerCache.new(),
+        current, previous, port, tid: std.bytes.load_u16_le(bytes, 64), rotated: now_ms(), deadline_ns: 0
+    }
+}
+
+pub fn Node.close(move node: Node) needs { std.sys.Net } {
+    std.mem.volatile_zero(mut node.current)
+    std.mem.volatile_zero(mut node.previous)
+    let Node { socket, .. } = move node
+    dht_rpc.Socket.close(move socket)
+}
+
+pub fn Node.id(node: Node) -> [u8; 32] { node.table.id }
+pub fn Node.size(node: Node) -> u64 { node.table.len() }
+/// Absolute monotonic time for the whole query sequence. Zero disables it.
+pub fn Node.set_deadline(mut node: Node, deadline_ns: u64) { node.deadline_ns = deadline_ns }
+pub fn Node.closest(node: Node, target: [u8; 32]) -> Vec<dht_rpc.Peer> { node.table.closest(target) }
+
+priv fn node_reply(mut node: Node, from: dht_rpc.Peer, req: dht_rpc.Request) -> Option<dht_rpc.Response>
+    needs { std.sys.Clock }
+{
+    if req.internal {
+        if req.token is .Some(token) {
+            if !dht_rpc.valid_token(from.host, token, node.current, node.previous) {
+                let .Some(fresh) = dht_rpc.token(from.host, node.current) else { return .None }
+                let reply = dht_rpc.Response.new(req.tid, destination(from))
+                reply.id = .Some(std.slice.to_vec(node.table.id))
+                reply.error = dht_rpc.INVALID_TOKEN
+                reply.token = .Some(std.slice.to_vec(fresh))
+                return .Some(move reply)
+            }
+        }
+        return node.table.reply(from, req)
+    }
+    if req.id.is_some() { let _ = node.table.add(from) }
+    let time = std.time.wall_ns() / 1000000
+    if time < 0 { return .None }
+    let .Some(reply) = node.cache.reply(from, req, node.table.id, node.current, node.previous, time.to_u64())
+        else { return .None }
+    if (req.command == FIND_PEER || req.command == LOOKUP) && reply.error == 0 {
+        let .Some(bytes) = req.target else { return .None }
+        if bytes.len() != 32 { return .None }
+        let target: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut target, bytes)
+        reply.closer_nodes = node.table.closest(target)
+    }
+    .Some(move reply)
+}
+
+/// Serve incoming requests while waiting on our own calls. Process a bounded
+/// batch per tick and report only responses and timeouts for pending calls.
+pub fn Node.poll(mut node: Node) -> Option<dht_rpc.Event>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    let now = now_ms()
+    // Match the ten 750 ms drain ticks of dht-rpc 6.26.2.
+    if now - node.rotated >= 7500 {
+        // After two missed rotations neither previously issued token is valid.
+        let count: u64 = if now - node.rotated >= 15000 { 2 } else { 1 }
+        for _ in 0..count {
+            if !dht_rpc.rotate_secrets(mut node.current, mut node.previous) {
+                fail std.sys.io(.Invalid, "token rotation")
+            }
+        }
+        node.rotated = now
+    }
+    for _ in 0..32 {
+        let .Some(event) = node.socket.poll(now)? else { return .None }
+        match move event {
+            .Request(from, req) => {
+                if node_reply(mut node, from, req) is .Some(reply) {
+                    let _ = node.socket.send_response(reply)?
+                }
+            },
+            .Response(peer, res) => {
+                if res.id.is_some() { let _ = node.table.add(peer) }
+                return .Some(.Response(move peer, move res))
+            },
+            .Timeout(peer, tid) => return .Some(.Timeout(move peer, tid))
+        }
+    }
+    .None
+}
+
+/// Serialize a query on this node while still serving the peer network.
+/// The transaction socket bounds all retries and checks both source and TID.
+pub fn Node.call(mut node: Node, move request: dht_rpc.Request) -> Option<dht_rpc.Response>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    if node.deadline_ns != 0 && std.sys.Clock.now() >= node.deadline_ns { return .None }
+    node.tid = node.tid.wrapping_add(1)
+    request.tid = node.tid
+    request.id = .Some(std.slice.to_vec(node.table.id))
+    if !node.socket.send_request(request, now_ms())? { return .None }
+    loop {
+        if node.deadline_ns != 0 && std.sys.Clock.now() >= node.deadline_ns {
+            let _ = node.socket.cancel(node.tid)
+            return .None
+        }
+        if node.poll()? is .Some(event) {
+            let .Response(_, response) = move event else { return .None }
+            if response.tid != node.tid { return .None }
+            return .Some(move response)
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn destination(peer: dht_rpc.Peer) -> dht_rpc.Peer {
+    dht_rpc.Peer { host: peer.host.clone(), port: peer.port }
+}
+
+/// Query the seed for nearby nodes, then verify returned contacts before
+/// inserting them. The caller filters referrals according to network scope.
+pub fn Node.bootstrap(mut node: Node, seed: dht_rpc.Peer, allow: dht_rpc.Peer -> bool) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    if !allow(seed) { return false }
+    let query = node.table.query(0, destination(seed), .Some(node.table.id))
+    let .Some(response) = node.call(move query)? else { return false }
+    if response.error != 0 || response.id.is_none() { return false }
+    for contact in response.closer_nodes {
+        if !allow(contact) || contact.port == 0 || dht_rpc.peer_id(contact) == .Some(node.table.id) { continue }
+        let ping = node.table.query(0, destination(contact), .None)
+        let _ = node.call(move ping)?
+    }
+    true
+}
+
+pub fn Node.lookup(mut node: Node, peer: dht_rpc.Peer, target: [u8; 32], find: bool) -> Option<dht_rpc.Response>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    let request = dht_rpc.Request.new(0, destination(peer), false, if find { FIND_PEER } else { LOOKUP })
+    request.target = .Some(std.slice.to_vec(target))
+    node.call(move request)?
+}
+
+/// Publish or remove a signed peer record. Fetch a token for the same node and
+/// target immediately before signing. Refuse an unverified destination ID.
+pub fn Node.publish(
+    mut node: Node, peer: dht_rpc.Peer, target: [u8; 32], pair: hypercore_crypto.KeyPair,
+    move relays: Vec<Address>, remove: bool
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(reply) = node.lookup(peer, target, false)? else { return false }
+    if reply.error != 0 { return false }
+    let .Some(token) = move reply.token else { return false }
+    let .Some(id) = move reply.id else { return false }
+    let command = if remove { UNANNOUNCE } else { ANNOUNCE }
+    let record = PeerRecord { public_key: std.slice.to_vec(pair.public_key()), relay_addresses: move relays }
+    let value = Announce.new(move record)
+    if !sign_announce(mut value, command, target, token, id, pair) { return false }
+    let bytes = std.bytes.Bytes.new()
+    if !announce_encode(mut bytes, value) { return false }
+    let request = dht_rpc.Request.new(0, destination(peer), false, command)
+    request.target = .Some(std.slice.to_vec(target))
+    request.token = .Some(move token)
+    request.value = .Some(std.slice.to_vec(bytes.view_of()))
+    let .Some(ack) = node.call(move request)? else { return false }
+    ack.error == 0 && ack.id.is_some()
+}
