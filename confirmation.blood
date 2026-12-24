@@ -1,0 +1,61 @@
+namespace hyperdht
+
+/// Optional extra check for peers that agreed to attempt both direct and
+/// relay delivery. A one-byte probe can succeed in only one direction.
+/// Require the peer to echo a fresh challenge over the direct path before
+/// releasing the authenticated session to UDX. Echo only to the same
+/// observed endpoint and bound the number of transmissions.
+pub fn confirm_bidirectional(socket: std.os.Fd, h: Negotiated, deadline_ns: u64) -> bool
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let .Some(addr) = mapped_endpoint(h.endpoint) else { return false }
+    let .Some(secret) = h.noise.punch_key()? else { return false }
+    defer std.mem.volatile_zero(mut secret)
+    let challenge: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut challenge)
+    let random = hypercore_crypto.random_bytes(32)?
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    let _ = std.slice.copy_bytes(mut challenge, random)
+    let round: u64 = if h.initiator { 2 } else { 3 }
+    let echo: Option<[u8; 32]> = .None
+    let received = false
+    let input = std.bytes.Bytes.with_capacity(65535)
+    let next: u64 = 0
+    let count: u64 = 0
+    while std.sys.Clock.now() < deadline_ns && count < 16 {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            let nonce: [u8; 24] = [0; 24]
+            let _ = std.slice.copy_bytes(mut nonce, hypercore_crypto.random_bytes(24)?)
+            let state = Punch { round, firewall: 2, punching: true, token: .Some(challenge), echo }
+            let .Some(data) = punch_seal(secret, nonce, state, h.observed, .None) else { fail .Rejected }
+            let _ = std.sys.Net.send_to(socket, addr, data)?
+            if received {
+                // A lost final echo must not strand the other party.
+                let _ = std.sys.Net.send_to(socket, addr, data)?
+                return true
+            }
+            next = now + 80000000
+            count += 1
+        }
+        input.clear()
+        match try std.sys.Net.recv_from(socket, mut input, 65535) {
+            .Ok(info) => {
+                if info.addr != addr { continue }
+                let .Some(peer) = punch_open(secret, input, h.observed, h.endpoint) else { continue }
+                let .Some(value) = peer.token else { continue }
+                if peer.round != 5 - round || !peer.punching { continue }
+                if echo.is_some() && !punch_echo(value, echo) { continue }
+                received = punch_echo(challenge, peer.echo)
+                if received || echo.is_none() { next = 0 }
+                echo = .Some(value)
+            },
+            .Err(err) => {
+                if err.kind != .WouldBlock && !err.is_interrupted() { fail move err }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    false
+}
