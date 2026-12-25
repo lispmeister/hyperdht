@@ -44,7 +44,7 @@ priv fn resolve_peer(
             if peer_matches(reply, remote) { return destination(peer) }
         }
     }
-    fail .Rejected
+    fail .NoRoute
 }
 
 /// Resolve a public key via a trusted rendezvous seed and connect to a

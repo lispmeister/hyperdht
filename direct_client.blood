@@ -51,7 +51,7 @@ priv struct EarlyPacket {
 }
 
 @derive(Copy)
-pub enum DirectError { InvalidEndpoint, Rejected, TimedOut, Disconnected, BadRecord }
+pub enum DirectError { InvalidEndpoint, Rejected, TimedOut, Disconnected, BadRecord, NoRoute }
 
 @derive(Copy)
 pub enum DirectProgress { Idle, Progress, Closed }

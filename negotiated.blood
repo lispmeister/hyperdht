@@ -70,7 +70,7 @@ pub fn negotiate(
         let replies = walk(socket, bootstrap, remote, true, excluded, mut pending, deadline_ns, allow)?
         check_budget(deadline_ns)?
         let .Ok(route) = try replies.pop() else {
-            if excluded.is_empty() { fail .Rejected }
+            if excluded.is_empty() { fail .NoRoute }
             fail .TimedOut
         }
         let now = std.sys.Clock.now()
